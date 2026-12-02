@@ -2582,33 +2582,31 @@ fn world_caption(over: Option<&str>) -> String {
         }
     }
 }
-/// `//schem load <file>` / `//schem save <file>` / `//schem list` / `//schem paste <file>`
-struct Schem;
-impl Sub for Schem {
-    fn node() -> &'static str {
-        nodes::CLIPBOARD
-    }
+#[derive(Clone, Copy)]
+enum SchemAction {
+    Save,
+    Load,
+    Paste,
+    List,
+}
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let sub = word(args, "action")?;
-
-        let settings = state::config();
-
-        match sub.as_str() {
-            "save" => schem_save(sender, args, &settings),
-
-            "load" => schem_load(sender, args, &settings, false),
-
-            "paste" => schem_load(sender, args, &settings, true),
-
-            "list" => schem_list(),
-
-            other => Err(format!(
-                "{other} is not a //schem action. Use save, load, paste or list."
-            )),
-        }
+impl CommandHandler for SchemAction {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        let said = require(&sender, &server, nodes::CLIPBOARD).and_then(|()| match self {
+            Self::Save => schem_save(&sender, &args, &state::config()),
+            Self::Load => schem_load(&sender, &args, &state::config(), false),
+            Self::Paste => schem_load(&sender, &args, &state::config(), true),
+            Self::List => schem_list(),
+        });
+        Ok(answer(&sender, said))
     }
 }
+
 /// Where schematics live.
 ///
 /// Inside the plugin's own data folder rather than the server's working directory: the
@@ -4186,22 +4184,16 @@ fn radius_brush_node<T: Sub + Send + Sync + 'static>(brush: &'static str) -> Com
         .then(CommandNode::argument("radius", double()).execute(sub::<T>()))
 }
 
-/// `//schem <action> [file] [position]`
-///
-/// One node with a word for the action rather than four separate trees, because the
-/// actions differ in which arguments they take and a single node lets the handler
-/// refuse an action with the arguments it does not use. Four literal children would
-/// mean four copies of the permission check and four chances for one of them to drift.
+/// Builds literal action nodes so Pumpkin can complete them without a Wasm callback.
 fn schem_node<T: Attach>(top: T) -> T {
-    let action = || CommandNode::argument("action", single_word());
-    let done = || sub::<Schem>();
-    let file = || CommandNode::argument("file", single_word()).execute(done());
+    let file = |action| CommandNode::argument("file", single_word()).execute(action);
+    let positioned_file =
+        |action| file(action).then(CommandNode::argument("position", block_pos()).execute(action));
 
-    top.then(
-        action()
-            .execute(done())
-            .then(file().then(CommandNode::argument("position", block_pos()).execute(done()))),
-    )
+    top.then(CommandNode::literal("save").then(positioned_file(SchemAction::Save)))
+        .then(CommandNode::literal("load").then(file(SchemAction::Load)))
+        .then(CommandNode::literal("paste").then(positioned_file(SchemAction::Paste)))
+        .then(CommandNode::literal("list").execute(SchemAction::List))
 }
 
 /// `//info [position]`
