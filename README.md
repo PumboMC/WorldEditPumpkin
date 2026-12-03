@@ -4,7 +4,7 @@ A WorldEdit-style plugin for Pumpkin, modeled on [FastAsyncWorldEdit](https://gi
 
 ## Installation
 
-Built for Pumpkin **0.2.1+26.3-26.51**. Install `worldedit_pumpkin.wasm` in the server's plugin directory.
+Tested with Pumpkin **0.2.2+26.3-26.60**. Install `worldedit_pumpkin.wasm` in the server's plugin directory.
 
 ## Features
 

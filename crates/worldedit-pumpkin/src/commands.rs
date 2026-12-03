@@ -58,7 +58,7 @@ use crate::{
     arguments::{
         Sender, block_pos, block_position, boolean, double, fail, flag, integer, integer_type,
         number, optional_integer, optional_number, optional_word, quotable, require, single_word,
-        suggest_blocks, suggest_words, text, word,
+        text, word,
     },
     config::Config,
     jobs::{self, Caption},
@@ -1180,7 +1180,7 @@ impl<const ABOVE: bool> Sub for Remove<ABOVE> {
 }
 /// `//overlay <pattern>`
 fn overlay_node<T: Attach>(top: T) -> T {
-    top.then(block_arg("pattern", quotable()).execute(sub::<Overlay>()))
+    top.then(CommandNode::argument("pattern", quotable()).execute(sub::<Overlay>()))
 }
 /// `//naturalize`
 fn naturalize_node<T: Attach>(top: T) -> T {
@@ -1188,7 +1188,7 @@ fn naturalize_node<T: Attach>(top: T) -> T {
 }
 /// `//fill <pattern> <radius> [depth] [direction]`
 fn fill_node<T: Attach>(top: T) -> T {
-    let pattern = || block_arg("pattern", quotable());
+    let pattern = || CommandNode::argument("pattern", quotable());
 
     let radius = || CommandNode::argument("radius", double());
 
@@ -1208,7 +1208,7 @@ fn fill_node<T: Attach>(top: T) -> T {
 }
 /// `//fillr <pattern> <radius> [depth]`
 fn fillr_node<T: Attach>(top: T) -> T {
-    let pattern = || block_arg("pattern", quotable());
+    let pattern = || CommandNode::argument("pattern", quotable());
 
     let radius = || CommandNode::argument("radius", double());
 
@@ -1233,20 +1233,6 @@ fn remove_node<T: Sub + Send + Sync + 'static, R: Attach>(top: R) -> R {
             .execute(sub::<T>())
             .then(CommandNode::argument("height", integer_type()).execute(sub::<T>())),
     )
-}
-/// A block argument, with block completion attached.
-///
-/// The name is a parameter rather than baked in, and that is the whole point. A helper
-/// that hard-coded `pattern` silently renamed `//replace`'s `from` and `to` and
-/// `//replacenear`'s `from`; both handlers went on reading the names they had always
-/// read, so both commands answered as if their own arguments were missing. Spelling the
-/// name at every call site leaves no helper that *can* drift the tree from the handler.
-///
-/// Every block-taking command goes through here rather than calling
-/// `CommandNode::argument` directly, so completion cannot be forgotten on the one
-/// command somebody notices it missing on.
-fn block_arg(name: &'static str, kind: &'static ArgumentType) -> CommandNode {
-    suggest_blocks(CommandNode::argument(name, kind))
 }
 /// `//pos1 [position]`
 struct Pos1;
@@ -2596,33 +2582,31 @@ fn world_caption(over: Option<&str>) -> String {
         }
     }
 }
-/// `//schem load <file>` / `//schem save <file>` / `//schem list` / `//schem paste <file>`
-struct Schem;
-impl Sub for Schem {
-    fn node() -> &'static str {
-        nodes::CLIPBOARD
-    }
+#[derive(Clone, Copy)]
+enum SchemAction {
+    Save,
+    Load,
+    Paste,
+    List,
+}
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let sub = word(args, "action")?;
-
-        let settings = state::config();
-
-        match sub.as_str() {
-            "save" => schem_save(sender, args, &settings),
-
-            "load" => schem_load(sender, args, &settings, false),
-
-            "paste" => schem_load(sender, args, &settings, true),
-
-            "list" => schem_list(),
-
-            other => Err(format!(
-                "{other} is not a //schem action. Use save, load, paste or list."
-            )),
-        }
+impl CommandHandler for SchemAction {
+    fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        let said = require(&sender, &server, nodes::CLIPBOARD).and_then(|()| match self {
+            Self::Save => schem_save(&sender, &args, &state::config()),
+            Self::Load => schem_load(&sender, &args, &state::config(), false),
+            Self::Paste => schem_load(&sender, &args, &state::config(), true),
+            Self::List => schem_list(),
+        });
+        Ok(answer(&sender, said))
     }
 }
+
 /// Where schematics live.
 ///
 /// Inside the plugin's own data folder rather than the server's working directory: the
@@ -3770,7 +3754,7 @@ fn size_node<T: Attach>(top: T) -> T {
 /// `//count [mask]`
 fn count_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Count>())
-        .then(block_arg("mask", single_word()).execute(sub::<Count>()))
+        .then(CommandNode::argument("mask", single_word()).execute(sub::<Count>()))
 }
 /// `//chunk`
 fn chunk_node<T: Attach>(top: T) -> T {
@@ -3778,7 +3762,10 @@ fn chunk_node<T: Attach>(top: T) -> T {
 }
 /// `//set <pattern>`
 fn set_node<T: Attach>(top: T) -> T {
-    top.then(block_arg("pattern", &ArgumentType::String(StringType::Greedy)).execute(sub::<Set>()))
+    top.then(
+        CommandNode::argument("pattern", &ArgumentType::String(StringType::Greedy))
+            .execute(sub::<Set>()),
+    )
 }
 /// `//air`, which takes nothing.
 fn air_node<T: Attach>(top: T) -> T {
@@ -3803,21 +3790,21 @@ fn replace_node<T: Attach>(top: T) -> T {
     // `//replacenear`'s optional mask. The two children carry different names, so neither
 
     // collapses into the other in the host's builder.
-    let to = || block_arg("to", quotable());
+    let to = || CommandNode::argument("to", quotable());
     top.then(to().execute(sub::<Replace>()))
-        .then(block_arg("from", single_word()).then(to().execute(sub::<Replace>())))
+        .then(CommandNode::argument("from", single_word()).then(to().execute(sub::<Replace>())))
 }
 /// `//center <pattern>`
 fn center_node<T: Attach>(top: T) -> T {
-    top.then(block_arg("pattern", quotable()).execute(sub::<Center>()))
+    top.then(CommandNode::argument("pattern", quotable()).execute(sub::<Center>()))
 }
 /// `//walls <pattern>`
 fn walls_node<T: Attach>(top: T) -> T {
-    top.then(block_arg("pattern", quotable()).execute(sub::<Walls>()))
+    top.then(CommandNode::argument("pattern", quotable()).execute(sub::<Walls>()))
 }
 /// `//faces <pattern>`
 fn faces_node<T: Attach>(top: T) -> T {
-    top.then(block_arg("pattern", quotable()).execute(sub::<Faces>()))
+    top.then(CommandNode::argument("pattern", quotable()).execute(sub::<Faces>()))
 }
 /// `//sphere <pattern> <radius>` or `//sphere <pattern> <x> <y> <z>`
 ///
@@ -3830,7 +3817,7 @@ fn sphere_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     // continuation: the dispatcher would match `water` against the pattern, find every
     // radius branch unable to read it as a number, and run nothing at all. `cone_node`
     // gets this right already and the two are worth reading side by side.
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || CommandNode::argument("pattern", single_word());
     let radius = || CommandNode::argument("radius", double());
     let radius2 = || CommandNode::argument("radius2", double());
     let radius3 = || CommandNode::argument("radius3", double());
@@ -3865,7 +3852,7 @@ fn sphere_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
 fn cyl_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     // Nested under the pattern for the same reason as `sphere_node`: these are
     // continuations of the pattern, not alternatives to it.
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || CommandNode::argument("pattern", single_word());
     let radius = || CommandNode::argument("radius", double());
     let radius2 = || CommandNode::argument("radius2", double());
     let height = || CommandNode::argument("height", integer_type());
@@ -3886,7 +3873,7 @@ fn cyl_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
 /// `//line <pattern> [thickness]`
 fn line_node<T: Attach>(top: T) -> T {
     top.then(
-        block_arg("pattern", single_word())
+        CommandNode::argument("pattern", single_word())
             .execute(sub::<Line>())
             .then(CommandNode::argument("thickness", double()).execute(sub::<Line>())),
     )
@@ -3900,7 +3887,7 @@ fn copy_node<T: Attach>(top: T) -> T {
 /// `//cut [pattern]`
 fn cut_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Cut>())
-        .then(block_arg("pattern", single_word()).execute(sub::<Cut>()))
+        .then(CommandNode::argument("pattern", single_word()).execute(sub::<Cut>()))
 }
 
 /// `//paste [position]`
@@ -3945,7 +3932,7 @@ fn clear_history_node<T: Attach>(top: T) -> T {
 /// `//gmask [mask]`
 fn gmask_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Gmask>())
-        .then(block_arg("mask", single_word()).execute(sub::<Gmask>()))
+        .then(CommandNode::argument("mask", single_word()).execute(sub::<Gmask>()))
 }
 
 /// `//limit [amount]`
@@ -3965,7 +3952,7 @@ fn hollow_node<T: Attach>(top: T) -> T {
     top.then(
         CommandNode::argument("thickness", integer_type())
             .execute(sub::<Hollow>())
-            .then(block_arg("pattern", quotable()).execute(sub::<Hollow>())),
+            .then(CommandNode::argument("pattern", quotable()).execute(sub::<Hollow>())),
     )
 }
 
@@ -3977,7 +3964,7 @@ fn move_node<T: Attach>(top: T) -> T {
     let done = || sub::<Move>();
     let count = || CommandNode::argument("count", integer_type()).execute(done());
     let direction = || CommandNode::argument("direction", single_word()).execute(done());
-    let pattern = || block_arg("pattern", quotable()).execute(done());
+    let pattern = || CommandNode::argument("pattern", quotable()).execute(done());
 
     top.then(count().then(direction().then(pattern())))
 }
@@ -3995,7 +3982,7 @@ fn stack_node<T: Attach>(top: T) -> T {
 /// `//pyramid <pattern> <size>` or `//hpyramid`
 fn pyramid_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     top.then(
-        block_arg("pattern", single_word())
+        CommandNode::argument("pattern", single_word())
             .then(CommandNode::argument("size", integer_type()).execute(sub::<Pyramid<HOLLOW>>())),
     )
 }
@@ -4005,7 +3992,7 @@ fn cone_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     let done = || sub::<Cone<HOLLOW>>();
 
     top.then(
-        block_arg("pattern", single_word())
+        CommandNode::argument("pattern", single_word())
             .execute(done())
             .then(CommandNode::argument("radius", double()).execute(done()))
             .then(CommandNode::argument("height", integer_type()).execute(done())),
@@ -4046,10 +4033,11 @@ fn replace_near_node<T: Attach>(top: T) -> T {
         let mut argument = CommandNode::argument(name, integer_type());
 
         for spelling in spellings {
-            let mut branch = block_arg(spelling[spelling.len() - 1], single_word()).execute(done());
+            let mut branch =
+                CommandNode::argument(spelling[spelling.len() - 1], single_word()).execute(done());
 
             for name in spelling[..spelling.len() - 1].iter().rev() {
-                branch = block_arg(name, single_word()).then(branch);
+                branch = CommandNode::argument(name, single_word()).then(branch);
             }
 
             argument = argument.then(branch);
@@ -4118,7 +4106,8 @@ fn set_brush_node() -> CommandNode {
 
 /// `//brush cylinder [pattern] [radius] [height]`
 fn cylinder_brush_node() -> CommandNode {
-    let pattern = || block_arg("pattern", single_word()).execute(sub::<brushes::Cylinder>());
+    let pattern =
+        || CommandNode::argument("pattern", single_word()).execute(sub::<brushes::Cylinder>());
     let radius = || CommandNode::argument("radius", double()).execute(sub::<brushes::Cylinder>());
     let height =
         || CommandNode::argument("height", integer_type()).execute(sub::<brushes::Cylinder>());
@@ -4134,7 +4123,8 @@ fn cylinder_brush_node() -> CommandNode {
 
 /// `//brush line [pattern] [height]`
 fn line_brush_node() -> CommandNode {
-    let pattern = || block_arg("pattern", single_word()).execute(sub::<brushes::Line>());
+    let pattern =
+        || CommandNode::argument("pattern", single_word()).execute(sub::<brushes::Line>());
     let height = || CommandNode::argument("height", integer_type()).execute(sub::<brushes::Line>());
 
     CommandNode::literal("line")
@@ -4160,7 +4150,7 @@ fn smooth_brush_node() -> CommandNode {
 
 /// `//brush raise [pattern] [count] [radius]` and `//brush lower`
 fn move_brush_node<const DOWN: bool>(brush: &'static str) -> CommandNode {
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || CommandNode::argument("pattern", single_word());
     let count = || CommandNode::argument("count", integer_type());
     let radius = || CommandNode::argument("radius", double());
     CommandNode::literal(brush)
@@ -4178,7 +4168,7 @@ fn move_brush_node<const DOWN: bool>(brush: &'static str) -> CommandNode {
 
 /// `//brush <name> [pattern] [radius]` — the brushes that take a pattern and a size.
 fn pattern_brush_node<T: Sub + Send + Sync + 'static>(brush: &'static str) -> CommandNode {
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || CommandNode::argument("pattern", single_word());
     let radius = || CommandNode::argument("radius", double());
     CommandNode::literal(brush)
         .execute(sub::<T>())
@@ -4194,27 +4184,16 @@ fn radius_brush_node<T: Sub + Send + Sync + 'static>(brush: &'static str) -> Com
         .then(CommandNode::argument("radius", double()).execute(sub::<T>()))
 }
 
-/// `//schem <action> [file] [position]`
-///
-/// One node with a word for the action rather than four separate trees, because the
-/// actions differ in which arguments they take and a single node lets the handler
-/// refuse an action with the arguments it does not use. Four literal children would
-/// mean four copies of the permission check and four chances for one of them to drift.
+/// Builds literal action nodes so Pumpkin can complete them without a Wasm callback.
 fn schem_node<T: Attach>(top: T) -> T {
-    let action = || {
-        suggest_words(
-            CommandNode::argument("action", single_word()),
-            &["save", "load", "paste", "list"],
-        )
-    };
-    let done = || sub::<Schem>();
-    let file = || CommandNode::argument("file", single_word()).execute(done());
+    let file = |action| CommandNode::argument("file", single_word()).execute(action);
+    let positioned_file =
+        |action| file(action).then(CommandNode::argument("position", block_pos()).execute(action));
 
-    top.then(
-        action()
-            .execute(done())
-            .then(file().then(CommandNode::argument("position", block_pos()).execute(done()))),
-    )
+    top.then(CommandNode::literal("save").then(positioned_file(SchemAction::Save)))
+        .then(CommandNode::literal("load").then(file(SchemAction::Load)))
+        .then(CommandNode::literal("paste").then(positioned_file(SchemAction::Paste)))
+        .then(CommandNode::literal("list").execute(SchemAction::List))
 }
 
 /// `//info [position]`

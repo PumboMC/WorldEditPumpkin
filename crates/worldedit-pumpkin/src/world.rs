@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use pumpkin_plugin_api::{
     World as PumpkinWorld,
     world::{
-        BlockFlags, BlockPos as WitBlockPos, block_state_to_info, get_all_blocks,
-        get_block_state_by_id, resolve_block_state,
+        BlockFlags, BlockPos as WitBlockPos, block_state_to_info, get_block_state_by_id,
+        resolve_block_state,
     },
 };
 // `Registry` needs no world handle, so a name can be resolved without one.
@@ -48,14 +48,6 @@ pub struct Registry {
     /// Wasm guest is single-threaded and the engine never re-enters it.
     resolved: RefCell<Vec<(String, Option<u16>)>>,
 }
-
-/// Every block name the server has, enumerated once for the whole process.
-///
-/// A cache on [Registry] would be useless: a tab-completion builds a fresh one per
-/// keystroke and throws it away, so the thousand-block walk would happen on every key
-/// press. The block list cannot change while the server is running, so it belongs here
-/// rather than on a value that dies with the request.
-static ALL_BLOCK_NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
 /// Block names by state id, looked up at most once per distinct state.
 ///
@@ -103,26 +95,6 @@ impl Registry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Every block type the server has, by namespaced name.
-    ///
-    /// Sorted so a suggestion filter can be a simple prefix scan, and de-duplicated
-    /// because the host's list is one entry per block type with no promise that they are
-    /// distinct as written.
-    #[must_use]
-    pub fn all_block_names(&self) -> Vec<String> {
-        ALL_BLOCK_NAMES
-            .get_or_init(|| {
-                let mut names: Vec<String> = get_all_blocks()
-                    .iter()
-                    .map(|block| block.name.clone())
-                    .collect();
-                names.sort();
-                names.dedup();
-                names
-            })
-            .clone()
     }
 
     /// A block state spelled the way a schematic's palette spells it.
