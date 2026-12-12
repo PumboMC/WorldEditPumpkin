@@ -2215,8 +2215,9 @@ impl<const BIOMES: bool> Sub for Paste<BIOMES> {
                 Vec::new()
             };
 
+            // Through the registry, so a turned paste turns its stairs and signs too.
             Some((
-                clipboard.paste_steps(holder.transform(), shift),
+                clipboard.paste_steps_with(extent.registry(), holder.transform(), shift),
                 biomes,
                 origin,
             ))

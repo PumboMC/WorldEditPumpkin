@@ -511,9 +511,13 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
             let extent = world::PumpkinExtent::new(event.player.get_world());
             let probe = brush::probe_of(&extent);
             let steps = state::sessions().with(&name, |session| {
-                session
-                    .clipboard()
-                    .map(|holder| holder.clipboard().paste_steps(holder.transform(), centre))
+                session.clipboard().map(|holder| {
+                    holder.clipboard().paste_steps_with(
+                        extent.registry(),
+                        holder.transform(),
+                        centre,
+                    )
+                })
             });
             let affected = brush::apply(&brush, centre, None, None, &probe);
             (
