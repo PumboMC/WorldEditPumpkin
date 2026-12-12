@@ -2684,11 +2684,13 @@ fn schem_save(sender: &CommandSender, args: &ConsumedArgs, settings: &Config) ->
 
     // it is the only thing that knows the names. A state it cannot name would be written
 
-    // as air, which is why this is an error rather than a fallback.
+    // as air, which is why this is an error rather than a fallback. The palette key is the
+
+    // whole state, properties included, or every stair and log loads as its default.
 
     let registry = extent.registry();
 
-    let name_of = |state: u16| registry.block_name(state).map(str::to_string);
+    let name_of = |state: u16| registry.state_string(state).map(str::to_string);
 
     let bytes = worldedit_core::schematic::write(&clipboard, &name_of)
         .map_err(|problem| format!("could not write the schematic: {problem}"))?;
