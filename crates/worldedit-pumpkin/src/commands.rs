@@ -2995,14 +2995,16 @@ impl Sub for Up {
         Ok(format!("Moved up {distance} block(s) to {}.", show(to)))
     }
 }
-/// `//move <count> [direction] [pattern]`
+/// `//move [-b] <count> [direction] [pattern]`
 ///
 /// Moves the *selection's own contents*, which is what FAWE's `//move` does — it takes a
 /// `@Selection Region`, not a clipboard. An earlier version of this moved the clipboard,
 /// which is a different command FAWE does not have; `//move 5 up` on a build with
 /// something selected has to lift the build, not complain there is no clipboard.
-struct Move;
-impl Sub for Move {
+///
+/// `-b` moves the biomes too. As in WorldEdit, the biomes left behind are not changed.
+struct Move<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Move<BIOMES> {
     fn node() -> &'static str {
         nodes::EDIT
     }
@@ -3048,6 +3050,12 @@ impl Sub for Move {
             steps.push((pair.to, block));
         }
 
+        let biomes = if BIOMES {
+            worldedit_core::relocate::biome_pairs(&extent, &pairs)
+        } else {
+            Vec::new()
+        };
+
         let player = sender.get_name();
 
         let moved = steps.len();
@@ -3077,23 +3085,26 @@ impl Sub for Move {
 
         // handle inside it is not `Clone`, and the first one has already moved.
 
-        jobs::enqueue_paste(
+        jobs::enqueue_paste_with_biomes(
             &player,
             PumpkinExtent::new(standing_in(sender)?),
             Box::new(steps.into_iter()),
+            biomes,
             limit_for(&player),
         );
 
         Ok(format!("Moved {moved} blocks {count} block(s)."))
     }
 }
-/// `//stack <count> [direction] [distance]`
+/// `//stack [-b] <count> [distance] [direction]`
 ///
 /// Stacks the *selection's own contents* along a direction, which is what FAWE's
 /// `//stack` does — it too takes a `@Selection Region`. A clipboard has no need of
 /// stacking: pasting it repeatedly is what `//paste -a -s` already arranges.
-struct Stack;
-impl Sub for Stack {
+///
+/// `-b` stacks the biomes too.
+struct Stack<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Stack<BIOMES> {
     fn node() -> &'static str {
         nodes::EDIT
     }
@@ -3192,10 +3203,17 @@ impl Sub for Stack {
 
         let blocks = steps.len();
 
-        jobs::enqueue_paste(
+        let biomes = if BIOMES {
+            worldedit_core::relocate::biome_pairs(&extent, &pairs)
+        } else {
+            Vec::new()
+        };
+
+        jobs::enqueue_paste_with_biomes(
             &player,
             extent,
             Box::new(steps.into_iter()),
+            biomes,
             limit_for(&player),
         );
 
@@ -4116,27 +4134,39 @@ fn hollow_node<T: Attach>(top: T) -> T {
     )
 }
 
-/// `//move <count> [direction] [pattern]`
+/// `//move [-b] <count> [direction] [pattern]`
 fn move_node<T: Attach>(top: T) -> T {
+    top.then(move_arguments::<false>())
+        .then(CommandNode::literal("-b").then(move_arguments::<true>()))
+}
+
+/// The arguments of `//move`, after any switch.
+fn move_arguments<const BIOMES: bool>() -> CommandNode {
     // FAWE's order is count, direction, pattern. Each prefix is accepted so a truncated
     // command runs with defaults and a wrong one reports a syntax error rather than
     // silently reading a pattern as a direction.
-    let done = || sub::<Move>();
+    let done = || sub::<Move<BIOMES>>();
     let count = || CommandNode::argument("count", integer_type()).execute(done());
     let direction = || CommandNode::argument("direction", single_word()).execute(done());
     let pattern = || block_arg("pattern", quotable()).execute(done());
 
-    top.then(count().then(direction().then(pattern())))
+    count().then(direction().then(pattern()))
 }
 
-/// `//stack <count> [distance] [direction]`
+/// `//stack [-b] <count> [distance] [direction]`
 fn stack_node<T: Attach>(top: T) -> T {
-    let done = || sub::<Stack>();
+    top.then(stack_arguments::<false>())
+        .then(CommandNode::literal("-b").then(stack_arguments::<true>()))
+}
+
+/// The arguments of `//stack`, after any switch.
+fn stack_arguments<const BIOMES: bool>() -> CommandNode {
+    let done = || sub::<Stack<BIOMES>>();
     let count = || CommandNode::argument("count", integer_type()).execute(done());
     let distance = || CommandNode::argument("distance", integer_type()).execute(done());
     let direction = || CommandNode::argument("direction", single_word()).execute(done());
 
-    top.then(count().then(distance().then(direction())))
+    count().then(distance().then(direction()))
 }
 
 /// `//pyramid <pattern> <size>` or `//hpyramid`

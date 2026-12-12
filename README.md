@@ -26,7 +26,7 @@ Commands use `WorldEdit:` permission nodes and default to operator access. Edits
 | `/biomeinfo [-t\|-p]` | `WorldEdit:biome.info` | Reports the biomes in the selection, at the block in your line of sight (`-t`) or at your position (`-p`). |
 | `//setbiome [-p] <biome>` | `WorldEdit:biome.set` | Sets the biome of the selection, or of your position with `-p`. Respects `//gmask` and can be undone. |
 
-`//copy -b` and `//cut -b` copy biomes with the blocks, and `//paste -b` pastes them. `//schem save` stores the selection's biomes, and `//schem load` keeps a schematic's biomes for `//paste -b`. Biome ids can be written with or without the `minecraft:` prefix.
+`//copy -b` and `//cut -b` copy biomes with the blocks, and `//paste -b` pastes them. `//move -b` and `//stack -b` carry the biomes along. `//schem save` stores the selection's biomes, and `//schem load` keeps a schematic's biomes for `//paste -b`. Biome ids can be written with or without the `minecraft:` prefix.
 
 Minecraft stores one biome per 4x4x4 block cell, so a biome change covers every cell the selection touches. Players may have to rejoin to see changed biomes. WorldGuard checks are made at one block of each changed cell.
 
@@ -34,7 +34,7 @@ When upgrading from `WorldEditPumpkin`, stop the server and copy `plugins/data/W
 
 ## Limitations
 
-The command and brush selection is a subset of FastAsyncWorldEdit. Copy and paste do not include entities, `//move` and `//stack` do not move biomes, and rotation is limited to the Y axis. FAWE-specific compressed schematics are not supported. Test edits, schematics and protection in a scratch world before relying on them.
+The command and brush selection is a subset of FastAsyncWorldEdit. Copy and paste do not include entities, and rotation is limited to the Y axis. FAWE-specific compressed schematics are not supported. Test edits, schematics and protection in a scratch world before relying on them.
 
 ## Build
 
