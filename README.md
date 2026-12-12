@@ -4,7 +4,7 @@ A WorldEdit-style plugin for Pumpkin, modeled on [FastAsyncWorldEdit](https://gi
 
 ## Installation
 
-Built for Pumpkin **0.2.1+26.3-26.51**. Install `worldedit_pumpkin.wasm` in the server's plugin directory.
+Built for Pumpkin **0.3.0+26.4-26.70**. Install `worldedit_pumpkin.wasm` in the server's plugin directory.
 
 ## Features
 
@@ -25,10 +25,11 @@ The command and brush selection is a subset of FastAsyncWorldEdit. Copy and past
 ## Build
 
 ```sh
-cargo test --workspace
+cargo fetch --locked
+cargo test --locked --offline --workspace
 cargo build --locked --offline --release --target wasm32-wasip3 -p worldedit-pumpkin
 ```
 
 The Rust 1.100.0 toolchain and WASIp3 target are pinned in `rust-toolchain.toml`.
-The server must support WASIp3 as well as the pinned plugin WIT.
+The manifest pins the plugin API 0.2 SDK to the Pumpkin 0.3.0 release.
 
