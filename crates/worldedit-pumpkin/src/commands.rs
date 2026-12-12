@@ -37,12 +37,12 @@
 //! Brigadier cannot express `[pattern] [radius...]`; it can only express
 //! `[radius...] [pattern]`.
 //!
-//! The shape commands keep FAWE's order and give the pattern a `single-word`
-//! argument instead, registering one branch per arity so the dispatcher can pick the
-//! one that consumes the whole line. A `single-word` still accepts
-//! `oak_log[axis=y,waterlogged=false]` in full, so the only pattern it cannot take is
-//! one containing a space. Every other `//` command puts its greedy pattern last, or
-//! has no trailing arguments at all, so it stays greedy.
+//! The shape commands keep FAWE's order and give the pattern a `quotable` argument
+//! instead, registering one branch per arity so the dispatcher can pick the one that
+//! consumes the whole line. The host reads an unquoted `quotable` as
+//! `[0-9A-Za-z_.+-]` only, so a pattern or mask there that uses `:`, `#` or `[` has
+//! to be quoted, as in `//sphere "minecraft:oak_log[axis=y]" 5`. A pattern or mask
+//! that ends the command is greedy and takes any text unquoted.
 //!
 //! `//replace` is the one command that had to have its argument count changed to fit
 //! that: FAWE takes the mask `from` optionally and leaves it out of the common
@@ -56,9 +56,9 @@
 //! which would need three-axis rotation in the engine's transform.
 use crate::{
     arguments::{
-        Sender, block_pos, block_position, boolean, double, fail, flag, integer, integer_type,
-        number, optional_integer, optional_number, optional_word, quotable, require, single_word,
-        suggest_blocks, suggest_words, text, word,
+        Sender, block_pos, block_position, boolean, double, fail, flag, greedy, integer,
+        integer_type, number, optional_integer, optional_number, optional_word, quotable, require,
+        single_word, suggest_blocks, suggest_words, text, word,
     },
     biomes::{self, Biomes},
     jobs::{self, Caption},
@@ -69,10 +69,7 @@ use crate::{
 };
 use pumpkin_plugin_api::{
     Server, World as PumpkinWorld,
-    command::{
-        Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs,
-        StringType,
-    },
+    command::{Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs},
     commands::CommandHandler,
     text::TextComponent,
 };
@@ -3894,7 +3891,7 @@ fn size_node<T: Attach>(top: T) -> T {
 /// `//count [mask]`
 fn count_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Count>())
-        .then(block_arg("mask", single_word()).execute(sub::<Count>()))
+        .then(block_arg("mask", greedy()).execute(sub::<Count>()))
 }
 /// `//chunk`
 fn chunk_node<T: Attach>(top: T) -> T {
@@ -3902,7 +3899,7 @@ fn chunk_node<T: Attach>(top: T) -> T {
 }
 /// `//set <pattern>`
 fn set_node<T: Attach>(top: T) -> T {
-    top.then(block_arg("pattern", &ArgumentType::String(StringType::Greedy)).execute(sub::<Set>()))
+    top.then(block_arg("pattern", greedy()).execute(sub::<Set>()))
 }
 /// `//air`, which takes nothing.
 fn air_node<T: Attach>(top: T) -> T {
@@ -3929,7 +3926,7 @@ fn replace_node<T: Attach>(top: T) -> T {
     // collapses into the other in the host's builder.
     let to = || block_arg("to", quotable());
     top.then(to().execute(sub::<Replace>()))
-        .then(block_arg("from", single_word()).then(to().execute(sub::<Replace>())))
+        .then(block_arg("from", quotable()).then(to().execute(sub::<Replace>())))
 }
 /// `//center <pattern>`
 fn center_node<T: Attach>(top: T) -> T {
@@ -3954,7 +3951,7 @@ fn sphere_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     // continuation: the dispatcher would match `water` against the pattern, find every
     // radius branch unable to read it as a number, and run nothing at all. `cone_node`
     // gets this right already and the two are worth reading side by side.
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || block_arg("pattern", quotable());
     let radius = || CommandNode::argument("radius", double());
     let radius2 = || CommandNode::argument("radius2", double());
     let radius3 = || CommandNode::argument("radius3", double());
@@ -3989,7 +3986,7 @@ fn sphere_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
 fn cyl_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     // Nested under the pattern for the same reason as `sphere_node`: these are
     // continuations of the pattern, not alternatives to it.
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || block_arg("pattern", quotable());
     let radius = || CommandNode::argument("radius", double());
     let radius2 = || CommandNode::argument("radius2", double());
     let height = || CommandNode::argument("height", integer_type());
@@ -4010,7 +4007,7 @@ fn cyl_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
 /// `//line <pattern> [thickness]`
 fn line_node<T: Attach>(top: T) -> T {
     top.then(
-        block_arg("pattern", single_word())
+        block_arg("pattern", quotable())
             .execute(sub::<Line>())
             .then(CommandNode::argument("thickness", double()).execute(sub::<Line>())),
     )
@@ -4028,11 +4025,11 @@ fn copy_node<T: Attach>(top: T) -> T {
 /// `//cut [-b] [pattern]`
 fn cut_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Cut<false>>())
-        .then(block_arg("pattern", single_word()).execute(sub::<Cut<false>>()))
+        .then(block_arg("pattern", quotable()).execute(sub::<Cut<false>>()))
         .then(
             CommandNode::literal("-b")
                 .execute(sub::<Cut<true>>())
-                .then(block_arg("pattern", single_word()).execute(sub::<Cut<true>>())),
+                .then(block_arg("pattern", quotable()).execute(sub::<Cut<true>>())),
         )
 }
 
@@ -4064,12 +4061,7 @@ fn biome_info_node<T: Attach>(top: T) -> T {
 
 /// `//setbiome [-p] <biome>`
 fn set_biome_node<T: Attach>(top: T) -> T {
-    let biome = || {
-        suggest_words(
-            CommandNode::argument("biome", single_word()),
-            &biomes::NAMES,
-        )
-    };
+    let biome = || suggest_words(CommandNode::argument("biome", greedy()), &biomes::NAMES);
     top.then(biome().execute(sub::<SetBiome<false>>()))
         .then(CommandNode::literal("-p").then(biome().execute(sub::<SetBiome<true>>())))
 }
@@ -4110,7 +4102,7 @@ fn clear_history_node<T: Attach>(top: T) -> T {
 /// `//gmask [mask]`
 fn gmask_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Gmask>())
-        .then(block_arg("mask", single_word()).execute(sub::<Gmask>()))
+        .then(block_arg("mask", greedy()).execute(sub::<Gmask>()))
 }
 
 /// `//limit [amount]`
@@ -4172,7 +4164,7 @@ fn stack_arguments<const BIOMES: bool>() -> CommandNode {
 /// `//pyramid <pattern> <size>` or `//hpyramid`
 fn pyramid_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     top.then(
-        block_arg("pattern", single_word())
+        block_arg("pattern", quotable())
             .then(CommandNode::argument("size", integer_type()).execute(sub::<Pyramid<HOLLOW>>())),
     )
 }
@@ -4182,7 +4174,7 @@ fn cone_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     let done = || sub::<Cone<HOLLOW>>();
 
     top.then(
-        block_arg("pattern", single_word())
+        block_arg("pattern", quotable())
             .execute(done())
             .then(CommandNode::argument("radius", double()).execute(done()))
             .then(CommandNode::argument("height", integer_type()).execute(done())),
@@ -4223,10 +4215,10 @@ fn replace_near_node<T: Attach>(top: T) -> T {
         let mut argument = CommandNode::argument(name, integer_type());
 
         for spelling in spellings {
-            let mut branch = block_arg(spelling[spelling.len() - 1], single_word()).execute(done());
+            let mut branch = block_arg(spelling[spelling.len() - 1], quotable()).execute(done());
 
             for name in spelling[..spelling.len() - 1].iter().rev() {
-                branch = block_arg(name, single_word()).then(branch);
+                branch = block_arg(name, quotable()).then(branch);
             }
 
             argument = argument.then(branch);
@@ -4295,7 +4287,7 @@ fn set_brush_node() -> CommandNode {
 
 /// `//brush cylinder [pattern] [radius] [height]`
 fn cylinder_brush_node() -> CommandNode {
-    let pattern = || block_arg("pattern", single_word()).execute(sub::<brushes::Cylinder>());
+    let pattern = || block_arg("pattern", quotable()).execute(sub::<brushes::Cylinder>());
     let radius = || CommandNode::argument("radius", double()).execute(sub::<brushes::Cylinder>());
     let height =
         || CommandNode::argument("height", integer_type()).execute(sub::<brushes::Cylinder>());
@@ -4311,7 +4303,7 @@ fn cylinder_brush_node() -> CommandNode {
 
 /// `//brush line [pattern] [height]`
 fn line_brush_node() -> CommandNode {
-    let pattern = || block_arg("pattern", single_word()).execute(sub::<brushes::Line>());
+    let pattern = || block_arg("pattern", quotable()).execute(sub::<brushes::Line>());
     let height = || CommandNode::argument("height", integer_type()).execute(sub::<brushes::Line>());
 
     CommandNode::literal("line")
@@ -4337,7 +4329,7 @@ fn smooth_brush_node() -> CommandNode {
 
 /// `//brush raise [pattern] [count] [radius]` and `//brush lower`
 fn move_brush_node<const DOWN: bool>(brush: &'static str) -> CommandNode {
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || block_arg("pattern", quotable());
     let count = || CommandNode::argument("count", integer_type());
     let radius = || CommandNode::argument("radius", double());
     CommandNode::literal(brush)
@@ -4355,7 +4347,7 @@ fn move_brush_node<const DOWN: bool>(brush: &'static str) -> CommandNode {
 
 /// `//brush <name> [pattern] [radius]` — the brushes that take a pattern and a size.
 fn pattern_brush_node<T: Sub + Send + Sync + 'static>(brush: &'static str) -> CommandNode {
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || block_arg("pattern", quotable());
     let radius = || CommandNode::argument("radius", double());
     CommandNode::literal(brush)
         .execute(sub::<T>())
