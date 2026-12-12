@@ -8,7 +8,7 @@
 
 use crate::{
     block::{BlockResolver, BlockValue},
-    extent::Extent,
+    extent::WritableExtent,
     history::{Change, ChangeSet},
     mask::{Mask, MaskContext},
     math::BlockPos,
@@ -52,7 +52,7 @@ impl HistoryReplay {
     }
 
     /// Process at most `budget` changes, including refusals and no-ops.
-    pub fn step(&mut self, extent: &mut dyn Extent, budget: usize) -> StopReason {
+    pub async fn step(&mut self, extent: &mut impl WritableExtent, budget: usize) -> StopReason {
         let mut spent = 0;
         for change in self.pending.by_ref().take(budget) {
             spent += 1;
@@ -68,7 +68,7 @@ impl HistoryReplay {
             if before == target {
                 continue;
             }
-            if !extent.try_set_block(change.position, &target) {
+            if !extent.try_set_block(change.position, &target).await {
                 self.refused.push_change(change);
             } else if self.undo {
                 self.applied.push(change.position, target, before);
@@ -151,15 +151,19 @@ impl<'a> EditJob<'a> {
     /// Only for positions that are already in memory, such as a shape command's
     /// positions. A selection-sized edit has to be driven by [`EditJob::step`]
     /// instead.
-    pub fn run(mut self, extent: &mut dyn Extent, resolver: &dyn BlockResolver) -> ChangeSet {
-        self.step(extent, resolver, usize::MAX);
+    pub async fn run(
+        mut self,
+        extent: &mut impl WritableExtent,
+        resolver: &dyn BlockResolver,
+    ) -> ChangeSet {
+        self.step(extent, resolver, usize::MAX).await;
         self.changes
     }
 
     /// Changes up to `budget` blocks, then reports why it stopped.
-    pub fn step(
+    pub async fn step(
         &mut self,
-        extent: &mut dyn Extent,
+        extent: &mut impl WritableExtent,
         resolver: &dyn BlockResolver,
         budget: usize,
     ) -> StopReason {
@@ -200,7 +204,7 @@ impl<'a> EditJob<'a> {
             {
                 return StopReason::TooManyBlocks;
             }
-            if !extent.try_set_block(position, &replacement) {
+            if !extent.try_set_block(position, &replacement).await {
                 continue;
             }
             self.changes.push(position, original, replacement.clone());
@@ -293,7 +297,7 @@ impl<'a> PasteJob<'a> {
     }
 
     /// Writes up to `budget` blocks, then reports why it stopped.
-    pub fn step(&mut self, extent: &mut dyn Extent, budget: usize) -> StopReason {
+    pub async fn step(&mut self, extent: &mut impl WritableExtent, budget: usize) -> StopReason {
         let mut spent = 0usize;
         for (position, block) in self.steps.by_ref().take(budget) {
             spent += 1;
@@ -308,7 +312,7 @@ impl<'a> PasteJob<'a> {
             {
                 return StopReason::TooManyBlocks;
             }
-            if !extent.try_set_block(position, &block) {
+            if !extent.try_set_block(position, &block).await {
                 continue;
             }
             self.changes.push(position, original, block.clone());
@@ -331,8 +335,8 @@ impl<'a> PasteJob<'a> {
     /// A paste's blocks are all in memory already — they came out of the clipboard
     /// rather than off a walk — so there is nothing to resume and this is always a
     /// single pass.
-    pub fn run(mut self, extent: &mut dyn Extent) -> ChangeSet {
-        self.step(extent, usize::MAX);
+    pub async fn run(mut self, extent: &mut impl WritableExtent) -> ChangeSet {
+        self.step(extent, usize::MAX).await;
         self.changes
     }
 
@@ -382,13 +386,13 @@ impl<'a> ReplayJob<'a> {
     }
 
     /// Runs the replay to completion.
-    pub fn run(mut self, extent: &mut dyn Extent) -> ChangeSet {
-        self.step(extent, usize::MAX);
+    pub async fn run(mut self, extent: &mut impl WritableExtent) -> ChangeSet {
+        self.step(extent, usize::MAX).await;
         self.changes
     }
 
     /// Writes up to `budget` blocks, then reports why it stopped.
-    pub fn step(&mut self, extent: &mut dyn Extent, budget: usize) -> StopReason {
+    pub async fn step(&mut self, extent: &mut impl WritableExtent, budget: usize) -> StopReason {
         self.written = 0;
         for (position, block, clears_block_entity) in self.steps.by_ref() {
             let original = extent.get_block(position);
@@ -400,7 +404,7 @@ impl<'a> ReplayJob<'a> {
             } else {
                 block.clone()
             };
-            if !extent.try_set_block(position, &replacement) {
+            if !extent.try_set_block(position, &replacement).await {
                 self.written += 1;
                 if self.written >= budget {
                     return StopReason::Budget;
@@ -428,6 +432,13 @@ impl<'a> ReplayJob<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn complete_edit(future: impl std::future::Future<Output = ()>) {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(future.as_mut(), &mut context).is_ready());
+    }
+    use crate::extent::Extent;
     use crate::{
         block::BlockStateInfo,
         region::{CuboidRegion, Region},
@@ -438,152 +449,180 @@ mod tests {
 
     #[test]
     fn history_replay_preserves_world_and_retries_only_refused_writes() {
-        struct GuardedWorld {
-            blocks: [u16; 2],
-            deny_second: bool,
-        }
-        impl Extent for GuardedWorld {
-            fn get_block(&self, pos: BlockPos) -> BlockValue {
-                BlockValue::new(self.blocks[pos.x as usize])
+        complete_edit(async {
+            struct GuardedWorld {
+                blocks: [u16; 2],
+                deny_second: bool,
             }
-            fn set_block(&mut self, pos: BlockPos, block: &BlockValue) {
-                self.blocks[pos.x as usize] = block.state;
-            }
-            fn try_set_block(&mut self, pos: BlockPos, block: &BlockValue) -> bool {
-                if self.deny_second && pos.x == 1 {
-                    return false;
+            impl Extent for GuardedWorld {
+                fn get_block(&self, pos: BlockPos) -> BlockValue {
+                    BlockValue::new(self.blocks[pos.x as usize])
                 }
-                self.set_block(pos, block);
-                true
+                fn min_y(&self) -> i32 {
+                    0
+                }
+                fn max_y(&self) -> i32 {
+                    319
+                }
+                fn air_state(&self) -> u16 {
+                    AIR
+                }
             }
-            fn min_y(&self) -> i32 {
-                0
-            }
-            fn max_y(&self) -> i32 {
-                319
-            }
-            fn air_state(&self) -> u16 {
-                AIR
-            }
-        }
-        let mut history = crate::history::History::new(10);
-        let mut first = ChangeSet::new();
-        first.set_world("level".into(), "overworld".into());
-        first.push(
-            BlockPos::new(0, 0, 0),
-            BlockValue::new(AIR),
-            BlockValue::new(1),
-        );
-        history.remember(first);
-        let mut second = ChangeSet::new();
-        second.set_world("level".into(), "nether".into());
-        for x in 0..2 {
-            second.push(
-                BlockPos::new(x, 0, 0),
+            let mut history = crate::history::History::new(10);
+            let mut first = ChangeSet::new();
+            first.set_world("level".into(), "overworld".into());
+            first.push(
+                BlockPos::new(0, 0, 0),
                 BlockValue::new(AIR),
-                BlockValue::new(2),
+                BlockValue::new(1),
             );
-        }
-        history.remember(second);
-        let entry = history.begin_replay(true).unwrap();
-        assert_eq!(entry.world(), Some(("level", "nether")));
-        let mut world = GuardedWorld {
-            blocks: [2, 2],
-            deny_second: true,
-        };
-        let mut replay = HistoryReplay::new(entry, true);
-        assert_eq!(replay.step(&mut world, 1), StopReason::Budget);
-        assert_eq!(world.blocks, [AIR, 2]);
-        assert_eq!(replay.step(&mut world, 1), StopReason::Budget);
-        assert_eq!(replay.step(&mut world, 1), StopReason::Finished);
-        let (refused, applied) = replay.into_results();
-        assert_eq!((refused.affected(), applied.affected()), (1, 1));
-        assert_eq!(refused.world(), Some(("level", "nether")));
-        history.finish_replay(true, refused, applied);
-        assert_eq!((history.undo_depth(), history.redo_depth()), (2, 1));
+            history.remember(first);
+            let mut second = ChangeSet::new();
+            second.set_world("level".into(), "nether".into());
+            for x in 0..2 {
+                second.push(
+                    BlockPos::new(x, 0, 0),
+                    BlockValue::new(AIR),
+                    BlockValue::new(2),
+                );
+            }
+            history.remember(second);
+            let entry = history.begin_replay(true).unwrap();
+            assert_eq!(entry.world(), Some(("level", "nether")));
+            impl WritableExtent for GuardedWorld {
+                async fn try_set_block(&mut self, pos: BlockPos, block: &BlockValue) -> bool {
+                    if self.deny_second && pos.x == 1 {
+                        return false;
+                    }
+                    self.blocks[pos.x as usize] = block.state;
+                    true
+                }
+            }
 
-        world.deny_second = false;
-        let mut retry = HistoryReplay::new(history.begin_replay(true).unwrap(), true);
-        assert_eq!(retry.step(&mut world, 10), StopReason::Finished);
-        let (refused, applied) = retry.into_results();
-        assert!(refused.is_empty());
-        history.finish_replay(true, refused, applied);
-        assert_eq!(world.blocks, [AIR, AIR]);
-        let overworld = history.begin_replay(true).unwrap();
-        assert_eq!(overworld.world(), Some(("level", "overworld")));
-        let mut redo = HistoryReplay::new(history.begin_replay(false).unwrap(), false);
-        assert_eq!(redo.step(&mut world, 10), StopReason::Finished);
-        assert_eq!(world.blocks, [AIR, 2]);
+            let mut world = GuardedWorld {
+                blocks: [2, 2],
+                deny_second: true,
+            };
+            let mut replay = HistoryReplay::new(entry, true);
+            assert_eq!(replay.step(&mut world, 1).await, StopReason::Budget);
+            assert_eq!(world.blocks, [AIR, 2]);
+            assert_eq!(replay.step(&mut world, 1).await, StopReason::Budget);
+            assert_eq!(replay.step(&mut world, 1).await, StopReason::Finished);
+            let (refused, applied) = replay.into_results();
+            assert_eq!((refused.affected(), applied.affected()), (1, 1));
+            assert_eq!(refused.world(), Some(("level", "nether")));
+            history.finish_replay(true, refused, applied);
+            assert_eq!((history.undo_depth(), history.redo_depth()), (2, 1));
+
+            world.deny_second = false;
+            let mut retry = HistoryReplay::new(history.begin_replay(true).unwrap(), true);
+            assert_eq!(retry.step(&mut world, 10).await, StopReason::Finished);
+            let (refused, applied) = retry.into_results();
+            assert!(refused.is_empty());
+            history.finish_replay(true, refused, applied);
+            assert_eq!(world.blocks, [AIR, AIR]);
+            let overworld = history.begin_replay(true).unwrap();
+            assert_eq!(overworld.world(), Some(("level", "overworld")));
+            let mut redo = HistoryReplay::new(history.begin_replay(false).unwrap(), false);
+            assert_eq!(redo.step(&mut world, 10).await, StopReason::Finished);
+            assert_eq!(world.blocks, [AIR, 2]);
+        });
     }
 
     #[test]
     fn skipped_edit_and_paste_positions_consume_budget() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(4, 0, 0));
-        let mut world = World::air(region);
-        let mut edit = EditJob::new(selection(region), pattern("air"));
-        for _ in 0..5 {
-            assert_eq!(edit.step(&mut world, &TestBlocks, 1), StopReason::Budget);
-        }
-        assert_eq!(edit.step(&mut world, &TestBlocks, 1), StopReason::Finished);
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(4, 0, 0));
+            let mut world = World::air(region);
+            let mut edit = EditJob::new(selection(region), pattern("air"));
+            for _ in 0..5 {
+                assert_eq!(
+                    edit.step(&mut world, &TestBlocks, 1).await,
+                    StopReason::Budget
+                );
+            }
+            assert_eq!(
+                edit.step(&mut world, &TestBlocks, 1).await,
+                StopReason::Finished
+            );
 
-        let mut masked = EditJob::new(selection(region), pattern("stone")).with_mask(mask("dirt"));
-        for _ in 0..5 {
-            assert_eq!(masked.step(&mut world, &TestBlocks, 1), StopReason::Budget);
-        }
-        assert_eq!(
-            masked.step(&mut world, &TestBlocks, 1),
-            StopReason::Finished
-        );
+            let mut masked =
+                EditJob::new(selection(region), pattern("stone")).with_mask(mask("dirt"));
+            for _ in 0..5 {
+                assert_eq!(
+                    masked.step(&mut world, &TestBlocks, 1).await,
+                    StopReason::Budget
+                );
+            }
+            assert_eq!(
+                masked.step(&mut world, &TestBlocks, 1).await,
+                StopReason::Finished
+            );
 
-        let positions = (0..5).map(|x| (BlockPos::new(x, 0, 0), BlockValue::new(AIR)));
-        let mut paste = PasteJob::new(Box::new(positions));
-        for _ in 0..5 {
-            assert_eq!(paste.step(&mut world, 1), StopReason::Budget);
-        }
-        assert_eq!(paste.step(&mut world, 1), StopReason::Finished);
+            let positions = (0..5).map(|x| (BlockPos::new(x, 0, 0), BlockValue::new(AIR)));
+            let mut paste = PasteJob::new(Box::new(positions));
+            for _ in 0..5 {
+                assert_eq!(paste.step(&mut world, 1).await, StopReason::Budget);
+            }
+            assert_eq!(paste.step(&mut world, 1).await, StopReason::Finished);
+        });
     }
 
     #[test]
     fn refused_writes_never_enter_edit_paste_or_replay_history() {
-        struct Denied;
-        impl Extent for Denied {
-            fn get_block(&self, _: BlockPos) -> BlockValue {
-                BlockValue::new(AIR)
+        complete_edit(async {
+            struct Denied;
+            impl Extent for Denied {
+                fn get_block(&self, _: BlockPos) -> BlockValue {
+                    BlockValue::new(AIR)
+                }
+                fn min_y(&self) -> i32 {
+                    0
+                }
+                fn max_y(&self) -> i32 {
+                    319
+                }
+                fn air_state(&self) -> u16 {
+                    AIR
+                }
             }
-            fn set_block(&mut self, _: BlockPos, _: &BlockValue) {
-                panic!("refused write reached storage");
+            impl WritableExtent for Denied {
+                async fn try_set_block(&mut self, _: BlockPos, _: &BlockValue) -> bool {
+                    false
+                }
             }
-            fn try_set_block(&mut self, _: BlockPos, _: &BlockValue) -> bool {
-                false
-            }
-            fn min_y(&self) -> i32 {
-                0
-            }
-            fn max_y(&self) -> i32 {
-                319
-            }
-            fn air_state(&self) -> u16 {
-                AIR
-            }
-        }
-        let position = BlockPos::new(1, 64, 1);
-        let pattern = crate::pattern::parse("stone", &TestBlocks).unwrap();
-        let changes =
-            EditJob::new(Box::new([position].into_iter()), pattern).run(&mut Denied, &TestBlocks);
-        assert!(changes.is_empty());
-        let changes =
-            PasteJob::new(Box::new([(position, BlockValue::new(1))].into_iter())).run(&mut Denied);
-        assert!(changes.is_empty());
-        let changes = ReplayJob::new(Box::new(
-            [(position, BlockValue::new(1), false)].into_iter(),
-        ))
-        .run(&mut Denied);
-        assert!(changes.is_empty());
-        let pattern = crate::pattern::parse("stone", &TestBlocks).unwrap();
-        let mut job = EditJob::new(Box::new([position, position].into_iter()), pattern);
-        assert_eq!(job.step(&mut Denied, &TestBlocks, 1), StopReason::Budget);
-        assert_eq!(job.step(&mut Denied, &TestBlocks, 1), StopReason::Budget);
-        assert_eq!(job.step(&mut Denied, &TestBlocks, 1), StopReason::Finished);
+
+            let position = BlockPos::new(1, 64, 1);
+            let pattern = crate::pattern::parse("stone", &TestBlocks).unwrap();
+            let changes = EditJob::new(Box::new([position].into_iter()), pattern)
+                .run(&mut Denied, &TestBlocks)
+                .await;
+            assert!(changes.is_empty());
+            let changes = PasteJob::new(Box::new([(position, BlockValue::new(1))].into_iter()))
+                .run(&mut Denied)
+                .await;
+            assert!(changes.is_empty());
+            let changes = ReplayJob::new(Box::new(
+                [(position, BlockValue::new(1), false)].into_iter(),
+            ))
+            .run(&mut Denied)
+            .await;
+            assert!(changes.is_empty());
+            let pattern = crate::pattern::parse("stone", &TestBlocks).unwrap();
+            let mut job = EditJob::new(Box::new([position, position].into_iter()), pattern);
+            assert_eq!(
+                job.step(&mut Denied, &TestBlocks, 1).await,
+                StopReason::Budget
+            );
+            assert_eq!(
+                job.step(&mut Denied, &TestBlocks, 1).await,
+                StopReason::Budget
+            );
+            assert_eq!(
+                job.step(&mut Denied, &TestBlocks, 1).await,
+                StopReason::Finished
+            );
+        });
     }
 
     struct TestBlocks;
@@ -648,19 +687,21 @@ mod tests {
         }
     }
 
+    impl World {
+        fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
+            let index = self.index(position);
+            if let Some(slot) = self.blocks.get_mut(index) {
+                *slot = block.clone();
+            }
+        }
+    }
+
     impl Extent for World {
         fn get_block(&self, position: BlockPos) -> BlockValue {
             self.blocks
                 .get(self.index(position))
                 .cloned()
                 .unwrap_or_default()
-        }
-
-        fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
-            let index = self.index(position);
-            if let Some(slot) = self.blocks.get_mut(index) {
-                *slot = block.clone();
-            }
         }
 
         fn min_y(&self) -> i32 {
@@ -673,6 +714,13 @@ mod tests {
 
         fn air_state(&self) -> u16 {
             AIR
+        }
+    }
+
+    impl WritableExtent for World {
+        async fn try_set_block(&mut self, pos: BlockPos, block: &BlockValue) -> bool {
+            self.set_block(pos, block);
+            true
         }
     }
 
@@ -690,39 +738,45 @@ mod tests {
 
     #[test]
     fn a_finished_job_reports_every_block_it_changed() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
-        let mut world = World::air(region);
-        let job = EditJob::new(selection(region), pattern("stone"));
-        let changes = job.run(&mut world, &TestBlocks);
-        assert_eq!(changes.affected(), 3);
-        assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 1);
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let mut world = World::air(region);
+            let job = EditJob::new(selection(region), pattern("stone"));
+            let changes = job.run(&mut world, &TestBlocks).await;
+            assert_eq!(changes.affected(), 3);
+            assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 1);
+        });
     }
 
     /// A no-op replacement must not be recorded, or `//undo` on a selection that
     /// was already stone would put blocks back that never moved.
     #[test]
     fn writing_the_block_that_is_already_there_is_not_a_change() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(0, 0, 0));
-        let mut world = World::air(region);
-        world.set_block(BlockPos::new(0, 0, 0), &BlockValue::new(1));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(0, 0, 0));
+            let mut world = World::air(region);
+            world.set_block(BlockPos::new(0, 0, 0), &BlockValue::new(1));
 
-        let job = EditJob::new(selection(region), pattern("stone"));
-        assert_eq!(job.run(&mut world, &TestBlocks).affected(), 0);
+            let job = EditJob::new(selection(region), pattern("stone"));
+            assert_eq!(job.run(&mut world, &TestBlocks).await.affected(), 0);
+        });
     }
 
     /// A mask turns a set into a replace, and the affected count has to reflect
     /// only the positions that passed.
     #[test]
     fn a_mask_limits_which_positions_are_written() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
-        let mut world = World::air(region);
-        world.set_block(BlockPos::new(1, 0, 0), &BlockValue::new(2));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let mut world = World::air(region);
+            world.set_block(BlockPos::new(1, 0, 0), &BlockValue::new(2));
 
-        let job = EditJob::new(selection(region), pattern("stone")).with_mask(mask("dirt"));
-        let changes = job.run(&mut world, &TestBlocks);
-        assert_eq!(changes.affected(), 1);
-        assert_eq!(world.get_block(BlockPos::new(0, 0, 0)).state, AIR);
-        assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 1);
+            let job = EditJob::new(selection(region), pattern("stone")).with_mask(mask("dirt"));
+            let changes = job.run(&mut world, &TestBlocks).await;
+            assert_eq!(changes.affected(), 1);
+            assert_eq!(world.get_block(BlockPos::new(0, 0, 0)).state, AIR);
+            assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 1);
+        });
     }
 
     /// `#xaxis` compares every position to one latched coordinate, so a queued edit over
@@ -734,27 +788,34 @@ mod tests {
     /// position to itself accepts all five columns.
     #[test]
     fn an_axis_mask_edits_one_column_not_the_whole_selection() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(4, 0, 0));
-        let mut world = World::air(region);
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(4, 0, 0));
+            let mut world = World::air(region);
 
-        let mut job = EditJob::new(selection(region), pattern("stone")).with_mask(mask("#xaxis"));
-        while !job.step(&mut world, &TestBlocks, usize::MAX).finished() {}
+            let mut job =
+                EditJob::new(selection(region), pattern("stone")).with_mask(mask("#xaxis"));
+            while !job
+                .step(&mut world, &TestBlocks, usize::MAX)
+                .await
+                .finished()
+            {}
 
-        assert_eq!(
-            job.affected(),
-            1,
-            "#xaxis must latch one column, not accept every position"
-        );
-        for x in 0..=4 {
-            let position = BlockPos::new(x, 0, 0);
-            // The walk starts at the lowest X, so that is the column the mask
-            // latched on its first test.
             assert_eq!(
-                world.get_block(position).state == 1,
-                x == 0,
-                "x={x} disagrees with the one column #xaxis latches"
+                job.affected(),
+                1,
+                "#xaxis must latch one column, not accept every position"
             );
-        }
+            for x in 0..=4 {
+                let position = BlockPos::new(x, 0, 0);
+                // The walk starts at the lowest X, so that is the column the mask
+                // latched on its first test.
+                assert_eq!(
+                    world.get_block(position).state == 1,
+                    x == 0,
+                    "x={x} disagrees with the one column #xaxis latches"
+                );
+            }
+        });
     }
 
     /// A radius is measured from one latched origin, so a spread-out selection is
@@ -767,109 +828,124 @@ mod tests {
     /// a distance of zero and so matches nothing at all.
     #[test]
     fn a_radius_mask_edits_only_the_annulus_around_its_origin() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(30, 0, 0));
-        let mut world = World::air(region);
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(30, 0, 0));
+            let mut world = World::air(region);
 
-        let mut job =
-            EditJob::new(selection(region), pattern("stone")).with_mask(mask("{[5][10]}"));
-        while !job.step(&mut world, &TestBlocks, usize::MAX).finished() {}
+            let mut job =
+                EditJob::new(selection(region), pattern("stone")).with_mask(mask("{[5][10]}"));
+            while !job
+                .step(&mut world, &TestBlocks, usize::MAX)
+                .await
+                .finished()
+            {}
 
-        assert_eq!(job.affected(), 6, "expected the five-to-ten shell only");
-        for x in 0..=30 {
-            let position = BlockPos::new(x, 0, 0);
-            let in_annulus = (5..=10).contains(&x);
-            assert_eq!(
-                world.get_block(position).state == 1,
-                in_annulus,
-                "x={x} is not within five to ten of the latched origin"
-            );
-        }
+            assert_eq!(job.affected(), 6, "expected the five-to-ten shell only");
+            for x in 0..=30 {
+                let position = BlockPos::new(x, 0, 0);
+                let in_annulus = (5..=10).contains(&x);
+                assert_eq!(
+                    world.get_block(position).state == 1,
+                    in_annulus,
+                    "x={x} is not within five to ten of the latched origin"
+                );
+            }
+        });
     }
 
     /// A budgeted job has to be resumable and must not skip or repeat a position,
     /// because that would leave a half-edited world.
     #[test]
     fn a_budgeted_job_covers_the_whole_selection_across_several_steps() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
-        let mut world = World::air(region);
-        let mut job = EditJob::new(selection(region), pattern("stone"));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
+            let mut world = World::air(region);
+            let mut job = EditJob::new(selection(region), pattern("stone"));
 
-        let mut steps = 0;
-        loop {
-            let reason = job.step(&mut world, &TestBlocks, 3);
-            steps += 1;
-            if reason.finished() {
-                break;
+            let mut steps = 0;
+            loop {
+                let reason = job.step(&mut world, &TestBlocks, 3).await;
+                steps += 1;
+                if reason.finished() {
+                    break;
+                }
+                assert_eq!(reason, StopReason::Budget);
+                assert!(steps < 20, "the job should not need this many steps");
             }
-            assert_eq!(reason, StopReason::Budget);
-            assert!(steps < 20, "the job should not need this many steps");
-        }
-        assert_eq!(job.affected(), 10);
-        for x in 0..=9 {
-            assert_eq!(
-                world.get_block(BlockPos::new(x, 0, 0)).state,
-                1,
-                "block at x={x} was skipped"
-            );
-        }
+            assert_eq!(job.affected(), 10);
+            for x in 0..=9 {
+                assert_eq!(
+                    world.get_block(BlockPos::new(x, 0, 0)).state,
+                    1,
+                    "block at x={x} was skipped"
+                );
+            }
+        });
     }
 
     /// The block limit is what stops an admin's `//set` from rewriting a whole
     /// world. It must trigger rather than silently truncating.
     #[test]
     fn the_block_limit_stops_the_job() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
-        let mut world = World::air(region);
-        let mut job = EditJob::new(selection(region), pattern("stone")).with_limit(3);
-        assert_eq!(
-            job.step(&mut world, &TestBlocks, usize::MAX),
-            StopReason::TooManyBlocks
-        );
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
+            let mut world = World::air(region);
+            let mut job = EditJob::new(selection(region), pattern("stone")).with_limit(3);
+            assert_eq!(
+                job.step(&mut world, &TestBlocks, usize::MAX).await,
+                StopReason::TooManyBlocks
+            );
+        });
     }
 
     /// The limit counts blocks changed, not positions visited.
     #[test]
     fn the_block_limit_counts_changes_not_positions() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
-        let mut world = World::air(region);
-        for x in 0..10 {
-            world.set_block(BlockPos::new(x, 0, 0), &BlockValue::new(1));
-        }
-        // Only two of the ten are dirt, so replacing dirt with stone changes two.
-        world.set_block(BlockPos::new(0, 0, 0), &BlockValue::new(2));
-        world.set_block(BlockPos::new(1, 0, 0), &BlockValue::new(2));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
+            let mut world = World::air(region);
+            for x in 0..10 {
+                world.set_block(BlockPos::new(x, 0, 0), &BlockValue::new(1));
+            }
+            // Only two of the ten are dirt, so replacing dirt with stone changes two.
+            world.set_block(BlockPos::new(0, 0, 0), &BlockValue::new(2));
+            world.set_block(BlockPos::new(1, 0, 0), &BlockValue::new(2));
 
-        let job = EditJob::new(selection(region), pattern("stone"))
-            .with_mask(mask("dirt"))
-            .with_limit(5);
-        let changes = job.run(&mut world, &TestBlocks);
-        assert_eq!(changes.affected(), 2);
+            let job = EditJob::new(selection(region), pattern("stone"))
+                .with_mask(mask("dirt"))
+                .with_limit(5);
+            let changes = job.run(&mut world, &TestBlocks).await;
+            assert_eq!(changes.affected(), 2);
+        });
     }
 
     /// Undoing has to put the original blocks back, which is what makes the
     /// recorded change set worth keeping.
     #[test]
     fn replaying_a_change_set_inverts_the_edit() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
-        let mut world = World::air(region);
-        world.set_block(BlockPos::new(1, 0, 0), &BlockValue::new(2));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let mut world = World::air(region);
+            world.set_block(BlockPos::new(1, 0, 0), &BlockValue::new(2));
 
-        let changes =
-            EditJob::new(selection(region), pattern("stone")).run(&mut world, &TestBlocks);
-        assert_eq!(world.get_block(BlockPos::new(0, 0, 0)).state, 1);
+            let changes = EditJob::new(selection(region), pattern("stone"))
+                .run(&mut world, &TestBlocks)
+                .await;
+            assert_eq!(world.get_block(BlockPos::new(0, 0, 0)).state, 1);
 
-        let undo = ReplayJob::new(Box::new(
-            changes
-                .changes()
-                .iter()
-                .map(|change| (change.position, change.original.clone(), true))
-                .collect::<Vec<_>>()
-                .into_iter(),
-        ));
-        undo.run(&mut world);
+            let undo = ReplayJob::new(Box::new(
+                changes
+                    .changes()
+                    .iter()
+                    .map(|change| (change.position, change.original.clone(), true))
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            ));
+            undo.run(&mut world).await;
 
-        assert_eq!(world.get_block(BlockPos::new(0, 0, 0)).state, AIR);
-        assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 2);
+            assert_eq!(world.get_block(BlockPos::new(0, 0, 0)).state, AIR);
+            assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 2);
+        });
     }
 
     /// A world holding distinct states so a transposed paste is visible.
@@ -887,17 +963,19 @@ mod tests {
     /// was, one for one and in the right order.
     #[test]
     fn an_untransformed_paste_reproduces_the_capture() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
-        let world = striped_world();
-        let clipboard =
-            crate::clipboard::Clipboard::capture(&world, region, BlockPos::new(0, 0, 0));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let world = striped_world();
+            let clipboard =
+                crate::clipboard::Clipboard::capture(&world, region, BlockPos::new(0, 0, 0));
 
-        let steps = paste_steps(&clipboard, &Transform::Identity, BlockPos::new(0, 0, 0));
-        assert_eq!(steps.len(), 3);
-        for (destination, block) in steps {
-            assert_eq!(destination, BlockPos::new(destination.x, 0, 0));
-            assert_eq!(block.state, world.get_block(destination).state);
-        }
+            let steps = paste_steps(&clipboard, &Transform::Identity, BlockPos::new(0, 0, 0));
+            assert_eq!(steps.len(), 3);
+            for (destination, block) in steps {
+                assert_eq!(destination, BlockPos::new(destination.x, 0, 0));
+                assert_eq!(block.state, world.get_block(destination).state);
+            }
+        });
     }
 
     /// The shift is what moves a paste to a new anchor, and it has to apply after
@@ -905,77 +983,86 @@ mod tests {
     /// where the player is standing rather than on top of them.
     #[test]
     fn a_shift_moves_the_whole_paste() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
-        let world = striped_world();
-        let clipboard =
-            crate::clipboard::Clipboard::capture(&world, region, BlockPos::new(0, 0, 0));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let world = striped_world();
+            let clipboard =
+                crate::clipboard::Clipboard::capture(&world, region, BlockPos::new(0, 0, 0));
 
-        let steps = paste_steps(&clipboard, &Transform::Identity, BlockPos::new(0, 0, 10));
-        let mut xs: Vec<i32> = steps.iter().map(|(destination, _)| destination.x).collect();
-        xs.sort_unstable();
-        assert_eq!(xs, vec![0, 1, 2]);
-        for (destination, _) in &steps {
-            assert_eq!(destination.z, 10, "the shift should move Z only");
-        }
+            let steps = paste_steps(&clipboard, &Transform::Identity, BlockPos::new(0, 0, 10));
+            let mut xs: Vec<i32> = steps.iter().map(|(destination, _)| destination.x).collect();
+            xs.sort_unstable();
+            assert_eq!(xs, vec![0, 1, 2]);
+            for (destination, _) in &steps {
+                assert_eq!(destination.z, 10, "the shift should move Z only");
+            }
+        });
     }
 
     /// A quarter turn has to rotate the blocks, and because the capture is
     /// asymmetric (1, 2, 1) a rotation that leaves X alone would be caught here.
     #[test]
     fn a_rotated_paste_turns_the_copy_sideways() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
-        let world = striped_world();
-        let clipboard =
-            crate::clipboard::Clipboard::capture(&world, region, BlockPos::new(0, 0, 0));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let world = striped_world();
+            let clipboard =
+                crate::clipboard::Clipboard::capture(&world, region, BlockPos::new(0, 0, 0));
 
-        let steps = paste_steps(
-            &clipboard,
-            &Transform::RotateY(-90.0),
-            BlockPos::new(0, 0, 0),
-        );
-        // The strip ran along X, so after a quarter turn it runs along Z.
-        for (destination, _) in &steps {
-            assert_eq!(
-                destination.x, 0,
-                "the rotated paste should be a column in Z"
+            let steps = paste_steps(
+                &clipboard,
+                &Transform::RotateY(-90.0),
+                BlockPos::new(0, 0, 0),
             );
-        }
-        let mut zs: Vec<i32> = steps.iter().map(|(destination, _)| destination.z).collect();
-        zs.sort_unstable();
-        // Turning X into Z about the origin sends (x, 0, 0) to (0, 0, x), so the
-        // column occupies Z 0 through 2 rather than straddling the origin.
-        assert_eq!(zs, vec![0, 1, 2]);
+            // The strip ran along X, so after a quarter turn it runs along Z.
+            for (destination, _) in &steps {
+                assert_eq!(
+                    destination.x, 0,
+                    "the rotated paste should be a column in Z"
+                );
+            }
+            let mut zs: Vec<i32> = steps.iter().map(|(destination, _)| destination.z).collect();
+            zs.sort_unstable();
+            // Turning X into Z about the origin sends (x, 0, 0) to (0, 0, x), so the
+            // column occupies Z 0 through 2 rather than straddling the origin.
+            assert_eq!(zs, vec![0, 1, 2]);
+        });
     }
 
     /// A paste writes the captured block at each destination and records what was
     /// there, so `//undo` after a paste restores the world.
     #[test]
     fn a_paste_is_recorded_so_it_can_be_undone() {
-        let source_region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
-        let source = striped_world();
-        let clipboard =
-            crate::clipboard::Clipboard::capture(&source, source_region, BlockPos::new(0, 0, 0));
+        complete_edit(async {
+            let source_region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let source = striped_world();
+            let clipboard = crate::clipboard::Clipboard::capture(
+                &source,
+                source_region,
+                BlockPos::new(0, 0, 0),
+            );
 
-        let target_region = CuboidRegion::new(BlockPos::new(0, 0, 20), BlockPos::new(2, 0, 20));
-        let mut target = World::air(target_region);
-        let job = PasteJob::new(Box::new(
-            paste_steps(&clipboard, &Transform::Identity, BlockPos::new(0, 0, 20)).into_iter(),
-        ));
-        let changes = job.run(&mut target);
+            let target_region = CuboidRegion::new(BlockPos::new(0, 0, 20), BlockPos::new(2, 0, 20));
+            let mut target = World::air(target_region);
+            let job = PasteJob::new(Box::new(
+                paste_steps(&clipboard, &Transform::Identity, BlockPos::new(0, 0, 20)).into_iter(),
+            ));
+            let changes = job.run(&mut target).await;
 
-        assert_eq!(changes.affected(), 3);
-        assert_eq!(target.get_block(BlockPos::new(1, 0, 20)).state, 2);
+            assert_eq!(changes.affected(), 3);
+            assert_eq!(target.get_block(BlockPos::new(1, 0, 20)).state, 2);
 
-        let undo = ReplayJob::new(Box::new(
-            changes
-                .changes()
-                .iter()
-                .map(|change| (change.position, change.original.clone(), true))
-                .collect::<Vec<_>>()
-                .into_iter(),
-        ));
-        undo.run(&mut target);
-        assert_eq!(target.get_block(BlockPos::new(1, 0, 20)).state, AIR);
+            let undo = ReplayJob::new(Box::new(
+                changes
+                    .changes()
+                    .iter()
+                    .map(|change| (change.position, change.original.clone(), true))
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            ));
+            undo.run(&mut target).await;
+            assert_eq!(target.get_block(BlockPos::new(1, 0, 20)).state, AIR);
+        });
     }
     /// A weighted pattern really does write a mix, and writes the same mix twice.
     ///
@@ -986,33 +1073,39 @@ mod tests {
     /// across ticks would change under itself and the undo record would not match.
     #[test]
     fn a_weighted_pattern_writes_a_mix_and_is_repeatable() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(19, 0, 0));
-        let pattern = crate::pattern::parse("50%air,50%stone", &TestBlocks).expect("parses");
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(19, 0, 0));
+            let pattern = crate::pattern::parse("50%air,50%stone", &TestBlocks).expect("parses");
 
-        let run = || {
-            let mut world = World::air(region);
-            let mut job = EditJob::new(selection(region), pattern.clone());
-            while !job.step(&mut world, &TestBlocks, usize::MAX).finished() {}
-            world
-        };
+            let run = || async {
+                let mut world = World::air(region);
+                let mut job = EditJob::new(selection(region), pattern.clone());
+                while !job
+                    .step(&mut world, &TestBlocks, usize::MAX)
+                    .await
+                    .finished()
+                {}
+                world
+            };
 
-        let first = run();
-        let second = run();
-        let blocks: Vec<u16> = (0..20)
-            .map(|x| first.get_block(BlockPos::new(x, 0, 0)).state)
-            .collect();
+            let first = run().await;
+            let second = run().await;
+            let blocks: Vec<u16> = (0..20)
+                .map(|x| first.get_block(BlockPos::new(x, 0, 0)).state)
+                .collect();
 
-        assert!(
-            blocks.contains(&1) && blocks.contains(&AIR),
-            "a 50/50 pattern must write both, got {blocks:?}"
-        );
-        for x in 0..20 {
-            assert_eq!(
-                first.get_block(BlockPos::new(x, 0, 0)),
-                second.get_block(BlockPos::new(x, 0, 0)),
-                "the same position must get the same block every run"
+            assert!(
+                blocks.contains(&1) && blocks.contains(&AIR),
+                "a 50/50 pattern must write both, got {blocks:?}"
             );
-        }
+            for x in 0..20 {
+                assert_eq!(
+                    first.get_block(BlockPos::new(x, 0, 0)),
+                    second.get_block(BlockPos::new(x, 0, 0)),
+                    "the same position must get the same block every run"
+                );
+            }
+        });
     }
 
     /// The two arms come out roughly even, not one-dominant.
@@ -1021,17 +1114,23 @@ mod tests {
     /// it catches a roll that always picks the first arm, which a 50/50 split must not do.
     #[test]
     fn an_even_split_actually_splits() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(99, 0, 0));
-        let pattern = crate::pattern::parse("50%air,50%stone", &TestBlocks).expect("parses");
-        let mut world = World::air(region);
-        let mut job = EditJob::new(selection(region), pattern);
-        while !job.step(&mut world, &TestBlocks, usize::MAX).finished() {}
-        let stone = (0..100)
-            .filter(|x| world.get_block(BlockPos::new(*x, 0, 0)).state == 1)
-            .count();
-        assert!(
-            stone > 20 && stone < 80,
-            "expected a rough even split, got {stone}/100 stone"
-        );
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(99, 0, 0));
+            let pattern = crate::pattern::parse("50%air,50%stone", &TestBlocks).expect("parses");
+            let mut world = World::air(region);
+            let mut job = EditJob::new(selection(region), pattern);
+            while !job
+                .step(&mut world, &TestBlocks, usize::MAX)
+                .await
+                .finished()
+            {}
+            let stone = (0..100)
+                .filter(|x| world.get_block(BlockPos::new(*x, 0, 0)).state == 1)
+                .count();
+            assert!(
+                stone > 20 && stone < 80,
+                "expected a rough even split, got {stone}/100 stone"
+            );
+        });
     }
 }

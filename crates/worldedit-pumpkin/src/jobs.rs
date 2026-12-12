@@ -123,7 +123,7 @@ impl Pending {
     /// there is more to do. `budget` is passed in rather than stored because
     /// `blocks-per-tick` is re-read each tick, so a config reload takes effect on
     /// the edit already running.
-    fn advance(&mut self, budget: usize) -> Option<(ChangeSet, bool)> {
+    async fn advance(&mut self, budget: usize) -> Option<(ChangeSet, bool)> {
         // Destructured so the world is borrowed mutably and the registry immutably at
         // the same time, which is the pair of borrows a pattern edit needs: one to
         // write the block, one to name it.
@@ -137,14 +137,16 @@ impl Pending {
         match work {
             Work::Edit(job) => {
                 let resolver: &dyn BlockResolver = registry;
-                edit_job::tick(job.as_mut(), extent, resolver, budget, *limit).map(|progress| {
-                    let limited =
-                        matches!(progress.outcome, edit_job::Outcome::TooManyBlocks { .. });
-                    (progress.changes, limited)
-                })
+                edit_job::tick(job.as_mut(), extent, resolver, budget, *limit)
+                    .await
+                    .map(|progress| {
+                        let limited =
+                            matches!(progress.outcome, edit_job::Outcome::TooManyBlocks { .. });
+                        (progress.changes, limited)
+                    })
             }
             Work::Paste(job) => {
-                let reason = job.step(extent, budget);
+                let reason = job.step(extent, budget).await;
                 reason
                     .finished()
                     .then(|| (job.changes(), reason == StopReason::TooManyBlocks))
@@ -375,7 +377,7 @@ fn session_exists(player: &str, session_id: u64) -> bool {
 }
 
 impl ReplayPending {
-    fn advance(&mut self, server: &Server, budget: usize) -> bool {
+    async fn advance(&mut self, server: &Server, budget: usize) -> bool {
         let direction = if self.undo {
             crate::commands::Direction::Undo
         } else {
@@ -436,7 +438,7 @@ impl ReplayPending {
             });
         }
         let active = self.active.as_mut().expect("replay was initialized");
-        if !active.job.step(&mut active.extent, budget).finished() {
+        if !active.job.step(&mut active.extent, budget).await.finished() {
             return false;
         }
         let active = self.active.take().expect("replay was initialized");
@@ -512,7 +514,7 @@ pub fn now() -> u64 {
 /// queued, so the idle path is a lock and an emptiness check; stopping and
 /// restarting the task would mean racing the scheduler to notice a new edit
 /// arriving in between, which is more machinery than the check it saves.
-pub fn tick(server: Server) {
+pub async fn tick(server: Server) {
     if ADVANCING.swap(true, Ordering::Acquire) {
         return;
     }
@@ -531,7 +533,7 @@ pub fn tick(server: Server) {
         Queued::Edit(edit) => {
             if !session_exists(&edit.player, edit.session_id) {
                 true
-            } else if let Some((changes, limited)) = edit.advance(settings.blocks_per_tick) {
+            } else if let Some((changes, limited)) = edit.advance(settings.blocks_per_tick).await {
                 // Finish consumes the job below.
                 if let Queued::Edit(edit) = pending {
                     edit.finish(&server, &changes, limited);
@@ -541,7 +543,7 @@ pub fn tick(server: Server) {
                 false
             }
         }
-        Queued::Replay(replay) => replay.advance(&server, settings.blocks_per_tick),
+        Queued::Replay(replay) => replay.advance(&server, settings.blocks_per_tick).await,
         Queued::Clear { player, session_id } => {
             let cleared = {
                 let mut sessions = state::sessions();
@@ -580,7 +582,6 @@ pub(crate) fn send(server: &Server, player: &str, message: &str) {
 ///
 /// A named helper so the `'static` and `Send` bounds the queue needs are stated once
 /// rather than rediscovered at each call site.
-#[must_use]
 pub fn walk(region: CuboidRegion) -> Box<dyn Iterator<Item = BlockPos> + Send + 'static> {
     Box::new(RegionWalker::new(region.boxed()))
 }
