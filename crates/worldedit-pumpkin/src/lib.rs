@@ -33,6 +33,8 @@ use tracing::{error, info, warn};
 
 /// Reading WorldEdit's arguments out of the command tree.
 pub mod arguments;
+/// The server's biomes, by name.
+pub mod biomes;
 /// The brushes: shapes that follow the block you are looking at.
 pub mod brush;
 /// The commands.

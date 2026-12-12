@@ -1,6 +1,7 @@
 //! The clipboard: what `//copy` and `//cut` captured, and what `//paste` replays.
 
 use crate::{
+    biome::{BiomeId, cell_of, last_per_cell},
     block::{BlockResolver, BlockValue},
     extent::Extent,
     math::BlockPos,
@@ -14,11 +15,17 @@ use crate::{
 /// schematic format use: `index = x + y * width * length + z * width`. Keeping
 /// that order means a schematic written from this needs no reordering, and it is
 /// the order `CuboidRegion.iterator_old` already walks in.
+///
+/// Biomes are optional and kept per block in the same order, as Java's
+/// `BlockArrayClipboard` keeps them, so a rotated paste moves them with the blocks.
+/// A `None` entry is a position whose biome is unknown, such as one a schematic named
+/// with a biome this server does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clipboard {
     region: CuboidRegion,
     origin: BlockPos,
     blocks: Vec<BlockValue>,
+    biomes: Option<Vec<Option<BiomeId>>>,
 }
 
 impl Clipboard {
@@ -44,6 +51,7 @@ impl Clipboard {
             region,
             origin,
             blocks,
+            biomes: None,
         }
     }
 
@@ -58,6 +66,7 @@ impl Clipboard {
             region,
             origin,
             blocks: vec![air; dimensions.volume()],
+            biomes: None,
         }
     }
 
@@ -74,7 +83,74 @@ impl Clipboard {
             region,
             origin,
             blocks,
+            biomes: None,
         }
+    }
+
+    /// Captures the biomes of the clipboard's region from `source` as well, which is
+    /// `//copy -b`.
+    ///
+    /// Read once per 4x4x4 cell rather than once per block, since a cell has one biome.
+    pub fn capture_biomes(&mut self, source: &dyn Extent) {
+        let dimensions = self.region.dimensions();
+        let minimum = self.region.minimum();
+        let mut cells: std::collections::HashMap<BlockPos, Option<BiomeId>> =
+            std::collections::HashMap::new();
+        let mut biomes = Vec::with_capacity(dimensions.volume());
+        for y in 0..dimensions.y {
+            for z in 0..dimensions.z {
+                for x in 0..dimensions.x {
+                    let position = minimum.offset(x, y, z);
+                    let biome = *cells
+                        .entry(cell_of(position))
+                        .or_insert_with(|| source.get_biome(position));
+                    biomes.push(biome);
+                }
+            }
+        }
+        self.biomes = Some(biomes);
+    }
+
+    /// Replaces the biomes, which must be in the clipboard's own order like
+    /// [`Self::from_blocks`]. A list of the wrong length is refused and leaves the
+    /// clipboard without biomes, because it could not have come from this region.
+    pub fn set_biomes(&mut self, biomes: Vec<Option<BiomeId>>) {
+        self.biomes = (biomes.len() == self.blocks.len()).then_some(biomes);
+    }
+
+    /// Whether the clipboard carries biomes.
+    #[must_use]
+    pub fn has_biomes(&self) -> bool {
+        self.biomes.is_some()
+    }
+
+    /// The biome at a world position inside the captured region, if one was captured.
+    #[must_use]
+    pub fn biome_at(&self, position: BlockPos) -> Option<BiomeId> {
+        if !self.region.contains(position) {
+            return None;
+        }
+        let minimum = self.region.minimum();
+        let index = self.index(position.offset(-minimum.x, -minimum.y, -minimum.z));
+        self.biomes.as_ref()?.get(index).copied().flatten()
+    }
+
+    /// The `(destination, biome)` pairs `//paste -b` writes, one per destination cell.
+    ///
+    /// Each block's biome goes where the block goes, under the same transform and shift
+    /// as [`Self::paste_steps`]. Empty when the clipboard has no biomes.
+    #[must_use]
+    pub fn biome_steps(&self, transform: &Transform, shift: BlockPos) -> Vec<(BlockPos, BiomeId)> {
+        if self.biomes.is_none() {
+            return Vec::new();
+        }
+        last_per_cell(
+            crate::region::RegionWalker::new(self.region.boxed()).filter_map(|source| {
+                let biome = self.biome_at(source)?;
+                let rotated = transform.paste_position(source, self.origin);
+                Some((rotated.offset(shift.x, shift.y, shift.z), biome))
+            }),
+        )
     }
 
     /// The region the blocks were copied from, in world coordinates.
@@ -382,6 +458,82 @@ mod tests {
                 .and_then(|block| block.entity.clone()),
             Some(nbt)
         );
+    }
+
+    /// A world whose biome is its cell's X, so a biome shows where it was read from.
+    struct Striped;
+
+    impl Extent for Striped {
+        fn get_block(&self, _position: BlockPos) -> BlockValue {
+            BlockValue::new(1)
+        }
+
+        fn get_biome(&self, position: BlockPos) -> Option<BiomeId> {
+            Some(cell_of(position).x as BiomeId)
+        }
+
+        fn min_y(&self) -> i32 {
+            0
+        }
+
+        fn max_y(&self) -> i32 {
+            15
+        }
+
+        fn air_state(&self) -> u16 {
+            0
+        }
+    }
+
+    #[test]
+    fn a_biome_capture_keeps_each_blocks_biome() {
+        let region = CuboidRegion::new(BlockPos::new(2, 0, 0), BlockPos::new(9, 0, 0));
+        let mut clipboard = Clipboard::capture(&Striped, region, BlockPos::new(2, 0, 0));
+        assert!(!clipboard.has_biomes());
+        assert_eq!(clipboard.biome_at(BlockPos::new(5, 0, 0)), None);
+
+        clipboard.capture_biomes(&Striped);
+        assert!(clipboard.has_biomes());
+        assert_eq!(clipboard.biome_at(BlockPos::new(3, 0, 0)), Some(0));
+        assert_eq!(clipboard.biome_at(BlockPos::new(4, 0, 0)), Some(1));
+        assert_eq!(clipboard.biome_at(BlockPos::new(9, 0, 0)), Some(2));
+        assert_eq!(clipboard.biome_at(BlockPos::new(10, 0, 0)), None);
+    }
+
+    /// A pasted biome lands where its block lands, and each destination cell is written
+    /// once with the biome of the last block that reached it.
+    #[test]
+    fn pasted_biomes_follow_the_transform_one_write_per_cell() {
+        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(7, 0, 0));
+        let mut clipboard = Clipboard::capture(&Striped, region, BlockPos::new(0, 0, 0));
+        assert!(
+            clipboard
+                .biome_steps(&Transform::Identity, BlockPos::new(0, 0, 0))
+                .is_empty()
+        );
+        clipboard.capture_biomes(&Striped);
+
+        let steps = clipboard.biome_steps(&Transform::Identity, BlockPos::new(100, 0, 0));
+        assert_eq!(
+            steps,
+            vec![(BlockPos::new(103, 0, 0), 0), (BlockPos::new(107, 0, 0), 1)]
+        );
+
+        // A half turn sends x = 0..7 to x = 0..-7, so the biome of x = 7 lands at -7.
+        let turned = clipboard.biome_steps(&Transform::RotateY(180.0), BlockPos::new(0, 0, 0));
+        assert!(turned.contains(&(BlockPos::new(-7, 0, 0), 1)), "{turned:?}");
+        assert!(turned.contains(&(BlockPos::new(0, 0, 0), 0)), "{turned:?}");
+    }
+
+    #[test]
+    fn biomes_of_the_wrong_length_are_refused() {
+        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(1, 0, 0));
+        let mut clipboard = Clipboard::empty(region, BlockPos::new(0, 0, 0), BlockValue::default());
+        clipboard.set_biomes(vec![Some(1)]);
+        assert!(!clipboard.has_biomes());
+        clipboard.set_biomes(vec![Some(1), None]);
+        assert_eq!(clipboard.biome_at(BlockPos::new(0, 0, 0)), Some(1));
+        assert_eq!(clipboard.biome_at(BlockPos::new(1, 0, 0)), None);
     }
 
     #[test]

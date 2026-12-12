@@ -51,12 +51,21 @@ pub const LIMIT: &str = "WorldEdit:limit";
 /// `//info`.
 pub const INFO: &str = "WorldEdit:info";
 
+/// `/biomelist`, WorldEdit's `worldedit.biome.list`.
+pub const BIOME_LIST: &str = "WorldEdit:biome.list";
+
+/// `/biomeinfo`, WorldEdit's `worldedit.biome.info`.
+pub const BIOME_INFO: &str = "WorldEdit:biome.info";
+
+/// `//setbiome`, WorldEdit's `worldedit.biome.set`.
+pub const BIOME_SET: &str = "WorldEdit:biome.set";
+
 /// Every node this plugin registers, with the command category it gates.
 ///
 /// The pairs are `(node, description)`. Kept together so a new command cannot be
 /// added to the tree without the node existing, which is the failure that makes a
 /// command silently invisible to everybody.
-pub const ALL: [(&str, &str); 8] = [
+pub const ALL: [(&str, &str); 11] = [
     (USE, "Allows using /worldedit and the // commands."),
     (
         SELECTION,
@@ -78,6 +87,9 @@ pub const ALL: [(&str, &str); 8] = [
     (HISTORY, "Allows //undo, //redo and //clearhistory."),
     (LIMIT, "Allows //gmask, //limit and //world."),
     (INFO, "Allows //info."),
+    (BIOME_LIST, "Allows /biomelist."),
+    (BIOME_INFO, "Allows /biomeinfo."),
+    (BIOME_SET, "Allows //setbiome."),
 ];
 
 /// Whether `node` is inside this plugin's namespace, and so registerable.

@@ -60,6 +60,7 @@ use crate::{
         number, optional_integer, optional_number, optional_word, quotable, require, single_word,
         suggest_blocks, suggest_words, text, word,
     },
+    biomes::{self, Biomes},
     jobs::{self, Caption},
     nodes,
     session::Session,
@@ -77,6 +78,7 @@ use pumpkin_plugin_api::{
 };
 use std::marker::PhantomData;
 use worldedit_core::{
+    biome::{self, BiomeId},
     block::{BlockResolver, BlockValue},
     clipboard::ClipboardHolder,
     extent::{Extent, WritableExtent},
@@ -342,6 +344,16 @@ mod caption {
     /// `worldedit.pyramid.created` (`strings.json:534`), printed by
     /// `GenerationCommands.pyramid` (`:450`). `//hpyramid` delegates to it (`:425`).
     pub(super) const PYRAMID_CREATED: Caption = Caption::Always("{0} blocks have been created.");
+
+    /// `worldedit.setbiome.changed` as WorldEdit 7 words it, "Biomes were changed for
+    /// approximately {0} blocks.", with FAWE's `worldedit.setbiome.warning`
+    /// (`strings.json:309`) after it. The count is the positions visited, which is what
+    /// `BiomeCommands.setBiome` reports. The warning matters here: the server does not
+    /// resend changed biomes to players who already have the chunk.
+    pub(super) const SETBIOME_CHANGED: Caption = Caption::Always(
+        "Biomes were changed for approximately {0} blocks. You may have to re-join your game \
+         (or close and re-open your world) to see changes.",
+    );
 }
 /// Where a command that needs a position puts it: the argument, or the sender's feet.
 ///
@@ -2048,9 +2060,11 @@ impl Sub for Line {
         )
     }
 } // ## Clipboard commands 
-/// `//copy`
-struct Copy;
-impl Sub for Copy {
+/// `//copy [-b]`
+///
+/// `BIOMES` is WorldEdit's `-b` switch, which copies the biomes along with the blocks.
+struct Copy<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Copy<BIOMES> {
     fn node() -> &'static str {
         nodes::CLIPBOARD
     }
@@ -2066,7 +2080,11 @@ impl Sub for Copy {
 
         let origin = anchor(sender, args, "position")?;
 
-        let clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+        let mut clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+
+        if BIOMES {
+            clipboard.capture_biomes(&extent);
+        }
 
         let blocks = clipboard.len();
 
@@ -2091,9 +2109,12 @@ impl Sub for Copy {
 fn copy_caption(blocks: usize) -> String {
     format!("{blocks} blocks affected")
 }
-/// `//cut [pattern]`
-struct Cut;
-impl Sub for Cut {
+/// `//cut [-b] [pattern]`
+///
+/// `-b` copies the biomes as well. As in WorldEdit, the biomes left behind are not
+/// changed.
+struct Cut<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Cut<BIOMES> {
     fn node() -> &'static str {
         nodes::CLIPBOARD
     }
@@ -2115,10 +2136,14 @@ impl Sub for Cut {
 
         let blocks = region.dimensions().volume();
 
+        let mut clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+
+        if BIOMES {
+            clipboard.capture_biomes(&extent);
+        }
+
         state::sessions().with(&sender.get_name(), |session| {
-            session.set_clipboard(ClipboardHolder::new(
-                worldedit_core::clipboard::Clipboard::capture(&extent, region, origin),
-            ));
+            session.set_clipboard(ClipboardHolder::new(clipboard));
         });
 
         // The air-fill carries no caption: FAWE's `//cut` never prints a `worldedit.set.done`
@@ -2143,9 +2168,11 @@ impl Sub for Cut {
         ))
     }
 }
-/// `//paste [position]`
-struct Paste;
-impl Sub for Paste {
+/// `//paste [-b] [position]`
+///
+/// `-b` pastes the clipboard's biomes as well, when it has any.
+struct Paste<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Paste<BIOMES> {
     fn node() -> &'static str {
         nodes::CLIPBOARD
     }
@@ -2157,39 +2184,55 @@ impl Sub for Paste {
 
         let player = sender.get_name();
 
-        let prepared: Option<(Vec<(BlockPos, BlockValue)>, BlockPos)> =
-            state::sessions().with(&player, |session| {
-                let holder = session.clipboard()?;
+        type Prepared = (
+            Vec<(BlockPos, BlockValue)>,
+            Vec<(BlockPos, BiomeId)>,
+            BlockPos,
+        );
 
-                let clipboard = holder.clipboard();
+        let prepared: Option<Prepared> = state::sessions().with(&player, |session| {
+            let holder = session.clipboard()?;
 
-                let origin = clipboard.origin();
+            let clipboard = holder.clipboard();
 
-                // The shift moves the clipboard's origin to where the paste is wanted,
+            let origin = clipboard.origin();
 
-                // which is the player's feet unless a position was given. The rotation
+            // The shift moves the clipboard's origin to where the paste is wanted,
 
-                // is applied about the origin first, so `//rotate 90` then pasting beside
+            // which is the player's feet unless a position was given. The rotation
 
-                // the player lands the copy sideways of them rather than rotated around
+            // is applied about the origin first, so `//rotate 90` then pasting beside
 
-                // wherever it was copied.
+            // the player lands the copy sideways of them rather than rotated around
 
-                let shift = where_to.offset(-origin.x, -origin.y, -origin.z);
+            // wherever it was copied.
 
-                Some((clipboard.paste_steps(holder.transform(), shift), origin))
-            });
+            let shift = where_to.offset(-origin.x, -origin.y, -origin.z);
 
-        let Some((steps, origin)) = prepared else {
+            let biomes = if BIOMES {
+                clipboard.biome_steps(holder.transform(), shift)
+            } else {
+                Vec::new()
+            };
+
+            Some((
+                clipboard.paste_steps(holder.transform(), shift),
+                biomes,
+                origin,
+            ))
+        });
+
+        let Some((steps, biomes, origin)) = prepared else {
             return Err("Nothing to paste. //copy or //cut first.".to_string());
         };
 
         let count = steps.len();
 
-        jobs::enqueue_paste(
+        jobs::enqueue_paste_with_biomes(
             &player,
             extent,
             Box::new(steps.into_iter()),
+            biomes,
             limit_for(&player),
         );
 
@@ -2633,7 +2676,11 @@ fn schem_save(sender: &CommandSender, args: &ConsumedArgs) -> Said {
 
     let origin = anchor(sender, args, "position")?;
 
-    let clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+    // The biomes go in too, since the file is read straight from the world rather than
+    // from a clipboard that could have been copied with or without `-b`.
+    let mut clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+
+    clipboard.capture_biomes(&extent);
 
     let blocks = clipboard.len();
 
@@ -2649,7 +2696,7 @@ fn schem_save(sender: &CommandSender, args: &ConsumedArgs) -> Said {
 
     let name_of = |state: u16| registry.state_string(state).map(str::to_string);
 
-    let bytes = worldedit_core::schematic::write(&clipboard, &name_of)
+    let bytes = worldedit_core::schematic::write_with_biomes(&clipboard, &name_of, &Biomes)
         .map_err(|problem| format!("could not write the schematic: {problem}"))?;
 
     let path = schem_path(&word(args, "file")?)?;
@@ -2684,7 +2731,7 @@ fn schem_load(sender: &CommandSender, args: &ConsumedArgs, paste_now: bool) -> S
 
     let extent = here(sender)?;
 
-    let clipboard = worldedit_core::schematic::read(&bytes, extent.registry())
+    let clipboard = worldedit_core::schematic::read_with_biomes(&bytes, extent.registry(), &Biomes)
         .map_err(|problem| problem.to_string())?;
 
     let blocks = clipboard.len();
@@ -3600,6 +3647,124 @@ impl Sub for Info {
             describe(&extent, position)
         ))
     }
+} // ## Biome commands
+/// `/biomelist [-p <page>]`
+struct BiomeList;
+impl Sub for BiomeList {
+    fn node() -> &'static str {
+        nodes::BIOME_LIST
+    }
+
+    async fn run(_sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        let page = optional_integer(args, "page", 1)?;
+
+        biome_list_page(page)
+    }
+}
+/// How many biomes one `/biomelist` page holds: `PaginationBox.IDEAL_ROWS_FOR_PLAYER`.
+const BIOMES_PER_PAGE: usize = 8;
+/// One page of `/biomelist`, as `PaginationBox.create` lays it out.
+///
+/// The title is `BiomeCommands.biomeList`'s "Available Biomes", the page line is the
+/// box's "Page {page}/{count}" footer, and a page outside the list is
+/// `worldedit.error.invalid-page` (`strings.json:250`). Java shows each biome's
+/// translated name beside its id; this shows the id, which is what `//setbiome` takes.
+fn biome_list_page(page: i32) -> Said {
+    let count = biomes::NAMES.len().div_ceil(BIOMES_PER_PAGE);
+    let index = usize::try_from(page)
+        .ok()
+        .filter(|page| (1..=count).contains(page))
+        .ok_or_else(|| "Invalid page number".to_string())?;
+    let mut lines = vec!["Available Biomes".to_string()];
+    lines.extend(
+        biomes::NAMES
+            .iter()
+            .skip((index - 1) * BIOMES_PER_PAGE)
+            .take(BIOMES_PER_PAGE)
+            .map(|name| (*name).to_string()),
+    );
+    lines.push(format!("Page {index}/{count}"));
+    Ok(lines.join("\n"))
+}
+/// `/biomeinfo [-t|-p]`
+///
+/// `MODE` is the switch: none reads the selection, `t` the block in the player's line
+/// of sight and `p` the block they stand in, as `BiomeCommands.biomeInfo` does.
+struct BiomeInfo<const MODE: char>;
+impl<const MODE: char> Sub for BiomeInfo<MODE> {
+    fn node() -> &'static str {
+        nodes::BIOME_INFO
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+        let (positions, caption): (Vec<BlockPos>, &str) = match MODE {
+            't' => {
+                let player = sender
+                    .as_player()
+                    .ok_or_else(|| "Raytracing commands require a player!".to_string())?;
+                let target = player
+                    .ray_trace_block(BIOME_TRACE_REACH, false)
+                    .ok_or_else(|| "No block in sight!".to_string())?;
+                (
+                    vec![crate::world::from_wit(target.pos)],
+                    "Biomes at line of sight point: {0}",
+                )
+            }
+            'p' => {
+                let [x, y, z] = Sender::of(sender).position.ok_or_else(|| {
+                    "Command sender must be present in the world to use the -p flag.".to_string()
+                })?;
+                (vec![BlockPos::new(x, y, z)], "Biomes at your position: {0}")
+            }
+            _ => (
+                biome::cells(selection(sender)?).collect(),
+                "Biomes in your selection: {0}",
+            ),
+        };
+        let extent = here(sender)?;
+        let names: std::collections::BTreeSet<&str> = positions
+            .into_iter()
+            .filter_map(|position| extent.get_biome(position).and_then(biomes::name_of))
+            .collect();
+        Ok(caption.replacen("{0}", &names.into_iter().collect::<Vec<_>>().join(", "), 1))
+    }
+}
+/// How far `/biomeinfo -t` looks: `player.getBlockTrace(300)`.
+const BIOME_TRACE_REACH: f64 = 300.0;
+/// `//setbiome [-p] <biome>`
+///
+/// `AT_POSITION` is the `-p` switch, which sets the biome at the player's own block
+/// instead of over the selection. FAWE applies the global mask, so this does too.
+struct SetBiome<const AT_POSITION: bool>;
+impl<const AT_POSITION: bool> Sub for SetBiome<AT_POSITION> {
+    fn node() -> &'static str {
+        nodes::BIOME_SET
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        let text = word(args, "biome")?;
+        let biome = biomes::parse(&text).ok_or_else(|| biomes::unknown(&text))?;
+        let region = if AT_POSITION {
+            let [x, y, z] = Sender::of(sender).position.ok_or_else(|| {
+                "Command sender must be present in the world to use the -p flag.".to_string()
+            })?;
+            let position = BlockPos::new(x, y, z);
+            CuboidRegion::new(position, position)
+        } else {
+            selection(sender)?
+        };
+        let extent = here(sender)?;
+        let player = sender.get_name();
+        jobs::enqueue_biome(
+            &player,
+            extent,
+            jobs::walk(region),
+            biome,
+            mask_for(&player, None),
+            caption::SETBIOME_CHANGED,
+        );
+        Ok(String::new())
+    }
 } // ## The trees // // Every builder takes the literal it is to be spelled as, so `//set` and // `/worldedit set` come out of the same call. That is the only thing keeping the two // forms from drifting apart, which is exactly what happens when each is written twice. 
 /// A node a subcommand's subtree can be hung off.
 ///
@@ -3832,21 +3997,62 @@ fn line_node<T: Attach>(top: T) -> T {
     )
 }
 
-/// `//copy`, which takes nothing.
+/// `//copy [-b]`
+///
+/// A switch is a literal, which the dispatcher prefers over an argument that could also
+/// read it, so `-b` is never taken for a pattern or a position.
 fn copy_node<T: Attach>(top: T) -> T {
-    top.execute(sub::<Copy>())
+    top.execute(sub::<Copy<false>>())
+        .then(CommandNode::literal("-b").execute(sub::<Copy<true>>()))
 }
 
-/// `//cut [pattern]`
+/// `//cut [-b] [pattern]`
 fn cut_node<T: Attach>(top: T) -> T {
-    top.execute(sub::<Cut>())
-        .then(block_arg("pattern", single_word()).execute(sub::<Cut>()))
+    top.execute(sub::<Cut<false>>())
+        .then(block_arg("pattern", single_word()).execute(sub::<Cut<false>>()))
+        .then(
+            CommandNode::literal("-b")
+                .execute(sub::<Cut<true>>())
+                .then(block_arg("pattern", single_word()).execute(sub::<Cut<true>>())),
+        )
 }
 
-/// `//paste [position]`
+/// `//paste [-b] [position]`
 fn paste_node<T: Attach>(top: T) -> T {
-    top.execute(sub::<Paste>())
-        .then(CommandNode::argument("position", block_pos()).execute(sub::<Paste>()))
+    top.execute(sub::<Paste<false>>())
+        .then(CommandNode::argument("position", block_pos()).execute(sub::<Paste<false>>()))
+        .then(
+            CommandNode::literal("-b")
+                .execute(sub::<Paste<true>>())
+                .then(CommandNode::argument("position", block_pos()).execute(sub::<Paste<true>>())),
+        )
+}
+
+/// `/biomelist [-p <page>]`
+fn biome_list_node<T: Attach>(top: T) -> T {
+    top.execute(sub::<BiomeList>()).then(
+        CommandNode::literal("-p")
+            .then(CommandNode::argument("page", integer_type()).execute(sub::<BiomeList>())),
+    )
+}
+
+/// `/biomeinfo [-t|-p]`
+fn biome_info_node<T: Attach>(top: T) -> T {
+    top.execute(sub::<BiomeInfo<' '>>())
+        .then(CommandNode::literal("-t").execute(sub::<BiomeInfo<'t'>>()))
+        .then(CommandNode::literal("-p").execute(sub::<BiomeInfo<'p'>>()))
+}
+
+/// `//setbiome [-p] <biome>`
+fn set_biome_node<T: Attach>(top: T) -> T {
+    let biome = || {
+        suggest_words(
+            CommandNode::argument("biome", single_word()),
+            &biomes::NAMES,
+        )
+    };
+    top.then(biome().execute(sub::<SetBiome<false>>()))
+        .then(CommandNode::literal("-p").then(biome().execute(sub::<SetBiome<true>>())))
 }
 
 /// `//rotate <angle>`
@@ -4471,6 +4677,30 @@ const SPECS: &[Spec] = &[
         short: info_node::<Command>,
     },
     Spec {
+        names: &["//biomelist", "//biomels", "//listbiomes"],
+        bare: "biomelist",
+        description: "List the biomes //setbiome can set",
+        node: nodes::BIOME_LIST,
+        build: biome_list_node::<CommandNode>,
+        short: biome_list_node::<Command>,
+    },
+    Spec {
+        names: &["//biomeinfo"],
+        bare: "biomeinfo",
+        description: "Report the biomes in the selection, at you, or where you look",
+        node: nodes::BIOME_INFO,
+        build: biome_info_node::<CommandNode>,
+        short: biome_info_node::<Command>,
+    },
+    Spec {
+        names: &["//setbiome"],
+        bare: "setbiome",
+        description: "Set the biome of the selection or of your position",
+        node: nodes::BIOME_SET,
+        build: set_biome_node::<CommandNode>,
+        short: set_biome_node::<Command>,
+    },
+    Spec {
         names: &["//schem", "//schematic"],
         bare: "schem",
         description: "Save, load, paste or list Sponge v3 schematics",
@@ -4641,6 +4871,28 @@ pub fn all() -> Vec<Root> {
 
 #[cfg(test)]
 mod tests {
+    /// `/biomelist` pages through every biome eight at a time, as `PaginationBox` does,
+    /// and refuses a page that is not there rather than showing an empty one.
+    #[test]
+    fn the_biome_list_is_paged_like_worldedits() {
+        let first = super::biome_list_page(1).expect("the first page");
+        let lines: Vec<&str> = first.lines().collect();
+        assert_eq!(lines[0], "Available Biomes");
+        assert_eq!(lines[1], "minecraft:badlands");
+        assert_eq!(lines.len(), 1 + super::BIOMES_PER_PAGE + 1);
+        let pages = super::biomes::NAMES.len().div_ceil(super::BIOMES_PER_PAGE);
+        assert_eq!(lines[lines.len() - 1], format!("Page 1/{pages}"));
+
+        let last = super::biome_list_page(pages as i32).expect("the last page");
+        assert!(last.contains("minecraft:wooded_badlands"), "{last}");
+        for page in [0, -1, pages as i32 + 1] {
+            assert_eq!(
+                super::biome_list_page(page),
+                Err("Invalid page number".to_string())
+            );
+        }
+    }
+
     #[test]
     fn set_preserves_weighted_patterns_and_unwraps_quoted_patterns() {
         assert_eq!(super::set_pattern("50%air,50%stone"), "50%air,50%stone");

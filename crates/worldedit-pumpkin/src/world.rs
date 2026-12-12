@@ -11,6 +11,7 @@ use pumpkin_plugin_api::{
 };
 // `Registry` needs no world handle, so a name can be resolved without one.
 use worldedit_core::{
+    biome::BiomeId,
     block::{BlockResolver, BlockStateInfo, BlockValue},
     extent::{Extent, WritableExtent},
     math::BlockPos,
@@ -318,6 +319,11 @@ impl Extent for PumpkinExtent {
         }
     }
 
+    /// The host reports plains for a chunk that is not loaded.
+    fn get_biome(&self, position: BlockPos) -> Option<BiomeId> {
+        Some(crate::biomes::id_of(self.world.get_biome(wit(position))))
+    }
+
     fn min_y(&self) -> i32 {
         self.min_y
     }
@@ -349,6 +355,28 @@ impl WritableExtent for PumpkinExtent {
             return false;
         }
         self.write_block(position, block).await
+    }
+
+    /// Protection is asked about `position` alone, though the write changes the
+    /// whole 4x4x4 cell holding it. The host ignores a write to an unloaded chunk.
+    async fn try_set_biome(&mut self, position: BlockPos, biome: BiomeId) -> bool {
+        let Some(biome) = crate::biomes::biome_of(biome) else {
+            return false;
+        };
+        if !crate::protection::allows(
+            self.actor.as_deref(),
+            &self.level,
+            &self.dimension,
+            position,
+            3,
+        )
+        .await
+        {
+            self.denied += 1;
+            return false;
+        }
+        self.world.set_biome(wit(position), biome);
+        true
     }
 }
 

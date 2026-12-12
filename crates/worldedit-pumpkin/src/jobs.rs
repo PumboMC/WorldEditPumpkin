@@ -20,8 +20,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use pumpkin_plugin_api::{Server, text::TextComponent};
 use worldedit_core::{
+    biome::BiomeId,
     block::{BlockResolver, BlockValue},
-    edit::{EditJob, HistoryReplay, PasteJob, StopReason},
+    edit::{BiomeJob, EditJob, HistoryReplay, PasteJob, StopReason},
     history::ChangeSet,
     mask::Mask,
     math::BlockPos,
@@ -108,12 +109,14 @@ struct Pending {
     work: Work,
 }
 
-/// The two kinds of edit that can outlive the tick they started on.
+/// The kinds of edit that can outlive the tick they started on.
 enum Work {
     /// A pattern applied over positions.
     Edit(Box<EditJob<'static>>),
     /// A clipboard written to the world.
     Paste(Box<PasteJob<'static>>),
+    /// A biome set over positions, which is `//setbiome`.
+    Biome(Box<BiomeJob<'static>>),
 }
 
 impl Pending {
@@ -151,6 +154,11 @@ impl Pending {
                     .finished()
                     .then(|| (job.changes(), reason == StopReason::TooManyBlocks))
             }
+            Work::Biome(job) => {
+                let resolver: &dyn BlockResolver = registry;
+                let reason = job.step(extent, resolver, budget).await;
+                reason.finished().then(|| (job.changes(), false))
+            }
         }
     }
 
@@ -181,6 +189,12 @@ impl Pending {
                 ),
             );
         }
+        // `//setbiome` reports the positions it visited, which is WorldEdit's
+        // `visitor.getAffected()`, rather than the cells it changed.
+        let visited = match &self.work {
+            Work::Biome(job) => Some(job.visited()),
+            _ => None,
+        };
         if changes.is_empty() {
             // Nothing was written, so there is nothing to undo. FAWE likewise keeps
             // no history entry for an edit that changed no blocks, which is what
@@ -189,7 +203,12 @@ impl Pending {
             // The caption is not sent either. An edit that changed nothing has no
             // count to report, and the captions that would carry one say so for a
             // zero-block edit that never happened (`worldedit.set.done` is guarded
-            // precisely for this; the rest are simply not worth a line).
+            // precisely for this; the rest are simply not worth a line). The one
+            // exception is `//setbiome`, whose count is what it visited and which
+            // WorldEdit prints even when every cell already had the biome.
+            if let Some(caption) = visited.and_then(|count| self.caption.render(count)) {
+                send(server, &self.player, &caption);
+            }
             return;
         }
 
@@ -203,7 +222,8 @@ impl Pending {
             session.history_mut().remember(changes.clone());
         }
 
-        if !limited && let Some(caption) = self.caption.render(changes.affected()) {
+        let count = visited.unwrap_or_else(|| changes.affected());
+        if !limited && let Some(caption) = self.caption.render(count) {
             send(server, &self.player, &caption);
         }
     }
@@ -310,9 +330,20 @@ pub fn enqueue_paste(
     steps: Box<dyn Iterator<Item = (BlockPos, BlockValue)> + Send + 'static>,
     limit: Option<usize>,
 ) {
+    enqueue_paste_with_biomes(player, extent, steps, Vec::new(), limit);
+}
+
+/// [`enqueue_paste`], writing `biomes` once the blocks are down, which is `//paste -b`.
+pub fn enqueue_paste_with_biomes(
+    player: &str,
+    extent: PumpkinExtent,
+    steps: Box<dyn Iterator<Item = (BlockPos, BlockValue)> + Send + 'static>,
+    biomes: Vec<(BlockPos, BiomeId)>,
+    limit: Option<usize>,
+) {
     let extent = extent.with_actor(player);
     let registry = extent.registry().clone();
-    let mut job = PasteJob::new(steps);
+    let mut job = PasteJob::new(steps).with_biomes(biomes);
     if let Some(limit) = limit {
         job = job.with_limit(limit);
     }
@@ -324,6 +355,35 @@ pub fn enqueue_paste(
         limit,
         caption: Caption::Silent,
         work: Work::Paste(Box::new(job)),
+    });
+}
+
+/// Queues `//setbiome`, which prints `caption` with the number of positions it visited.
+///
+/// FAWE's `setBiome` runs under the edit session's mask, so the global mask applies.
+/// There is no block limit: a biome is not a block change.
+pub fn enqueue_biome(
+    player: &str,
+    extent: PumpkinExtent,
+    positions: Box<dyn Iterator<Item = BlockPos> + Send + 'static>,
+    biome: BiomeId,
+    mask: Option<Mask>,
+    caption: Caption,
+) {
+    let extent = extent.with_actor(player);
+    let registry = extent.registry().clone();
+    let mut job = BiomeJob::new(positions, biome);
+    if let Some(mask) = mask {
+        job = job.with_mask(mask);
+    }
+    push(Pending {
+        player: player.to_string(),
+        session_id: state::sessions().entry(player).id(),
+        registry,
+        extent,
+        limit: None,
+        caption,
+        work: Work::Biome(Box::new(job)),
     });
 }
 
@@ -344,7 +404,8 @@ struct ReplayPending {
     remaining: usize,
     completed: usize,
     changed: usize,
-    active: Option<ReplayActive>,
+    biomes_changed: usize,
+    active: Option<Box<ReplayActive>>,
 }
 
 /// Queue history replay behind edits already requested by this player.
@@ -357,8 +418,18 @@ pub fn enqueue_replay(player: &str, undo: bool, times: usize) {
         remaining: times,
         completed: 0,
         changed: 0,
+        biomes_changed: 0,
         active: None,
     }));
+}
+
+/// What a history replay changed, naming biome cells only when there were any.
+fn changed_summary(blocks: usize, biomes: usize) -> String {
+    if biomes == 0 {
+        format!("{blocks} blocks changed")
+    } else {
+        format!("{blocks} blocks and {biomes} biome cells changed")
+    }
 }
 
 /// Clear history in queue order, so it cannot race a replay or an edit finishing.
@@ -402,9 +473,9 @@ impl ReplayPending {
                     direction.nothing_left().to_owned()
                 } else {
                     format!(
-                        "{} ({} blocks changed).",
+                        "{} ({}).",
                         direction.replayed(self.completed),
-                        self.changed
+                        changed_summary(self.changed, self.biomes_changed)
                     )
                 };
                 send(server, &self.player, &message);
@@ -431,10 +502,10 @@ impl ReplayPending {
                 );
                 return true;
             };
-            self.active = Some(ReplayActive {
+            self.active = Some(Box::new(ReplayActive {
                 extent: PumpkinExtent::new(world).with_actor(&self.player),
                 job: HistoryReplay::new(changes, self.undo),
-            });
+            }));
         }
         let active = self.active.as_mut().expect("replay was initialized");
         if !active.job.step(&mut active.extent, budget).await.finished() {
@@ -442,8 +513,9 @@ impl ReplayPending {
         }
         let active = self.active.take().expect("replay was initialized");
         let (refused, applied) = active.job.into_results();
-        let refused_count = refused.affected();
+        let refused_count = refused.affected() + refused.biomes_affected();
         self.changed += applied.affected();
+        self.biomes_changed += applied.biomes_affected();
         if let Some(session) = state::sessions().get_mut(&self.player)
             && session.id() == self.session_id
         {
@@ -458,8 +530,8 @@ impl ReplayPending {
                 server,
                 &self.player,
                 &format!(
-                    "History replay changed {} blocks; {refused_count} writes were refused and remain available to retry.",
-                    self.changed
+                    "History replay changed {}; {refused_count} writes were refused and remain available to retry.",
+                    changed_summary(self.changed, self.biomes_changed)
                 ),
             );
             return true;
@@ -471,9 +543,9 @@ impl ReplayPending {
                 server,
                 &self.player,
                 &format!(
-                    "{} ({} blocks changed).",
+                    "{} ({}).",
                     direction.replayed(self.completed),
-                    self.changed
+                    changed_summary(self.changed, self.biomes_changed)
                 ),
             );
             true
@@ -685,6 +757,14 @@ mod tests {
             Caption::Always("{0} blocks have been created.").render(1),
             Some("1 blocks have been created.".to_string())
         );
+    }
+
+    /// An undo of `//setbiome` changes no blocks, so the summary has to say what it did
+    /// change rather than report zero.
+    #[test]
+    fn a_replay_summary_names_biome_cells_only_when_there_are_some() {
+        assert_eq!(changed_summary(12, 0), "12 blocks changed");
+        assert_eq!(changed_summary(0, 3), "0 blocks and 3 biome cells changed");
     }
 
     /// A caption that says nothing stays silent whatever the count.

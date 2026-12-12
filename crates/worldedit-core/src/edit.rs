@@ -7,9 +7,10 @@
 //! is what keeps their block-change limits identical.
 
 use crate::{
+    biome::{BiomeId, CellSet},
     block::{BlockResolver, BlockValue},
     extent::WritableExtent,
-    history::{Change, ChangeSet},
+    history::{BiomeChange, Change, ChangeSet},
     mask::{Mask, MaskContext},
     math::BlockPos,
     pattern::Pattern,
@@ -29,6 +30,7 @@ pub enum StopReason {
 /// A resumable history replay that retains refused changes for retry.
 pub struct HistoryReplay {
     pending: std::vec::IntoIter<Change>,
+    pending_biomes: std::vec::IntoIter<BiomeChange>,
     undo: bool,
     refused: ChangeSet,
     applied: ChangeSet,
@@ -45,6 +47,7 @@ impl HistoryReplay {
         }
         Self {
             pending: changes.changes().to_vec().into_iter(),
+            pending_biomes: changes.biome_changes().to_vec().into_iter(),
             undo,
             refused,
             applied,
@@ -52,6 +55,8 @@ impl HistoryReplay {
     }
 
     /// Process at most `budget` changes, including refusals and no-ops.
+    ///
+    /// Blocks are replayed before biomes, each in the order they were recorded.
     pub async fn step(&mut self, extent: &mut impl WritableExtent, budget: usize) -> StopReason {
         let mut spent = 0;
         for change in self.pending.by_ref().take(budget) {
@@ -74,6 +79,25 @@ impl HistoryReplay {
                 self.applied.push(change.position, target, before);
             } else {
                 self.applied.push(change.position, before, target);
+            }
+        }
+        for change in self.pending_biomes.by_ref().take(budget - spent) {
+            spent += 1;
+            let (target, other) = if self.undo {
+                (change.original, change.replacement)
+            } else {
+                (change.replacement, change.original)
+            };
+            let before = extent.get_biome(change.position).unwrap_or(other);
+            if before == target {
+                continue;
+            }
+            if !extent.try_set_biome(change.position, target).await {
+                self.refused.push_biome_change(change);
+            } else if self.undo {
+                self.applied.push_biome(change.position, target, before);
+            } else {
+                self.applied.push_biome(change.position, before, target);
             }
         }
         if spent == budget {
@@ -257,6 +281,7 @@ impl StopReason {
 /// a flag.
 pub struct PasteJob<'a> {
     steps: Box<dyn Iterator<Item = (BlockPos, BlockValue)> + Send + 'a>,
+    biomes: std::vec::IntoIter<(BlockPos, BiomeId)>,
     changes: ChangeSet,
     limit: Option<usize>,
 }
@@ -270,9 +295,20 @@ impl<'a> PasteJob<'a> {
     pub fn new(steps: Box<dyn Iterator<Item = (BlockPos, BlockValue)> + Send + 'a>) -> Self {
         Self {
             steps,
+            biomes: Vec::new().into_iter(),
             changes: ChangeSet::new(),
             limit: None,
         }
+    }
+
+    /// Also writes these `(destination, biome)` pairs once the blocks are down, which is
+    /// `//paste -b`.
+    ///
+    /// The block limit does not count them: a biome is not a block change.
+    #[must_use]
+    pub fn with_biomes(mut self, biomes: Vec<(BlockPos, BiomeId)>) -> Self {
+        self.biomes = biomes.into_iter();
+        self
     }
 
     /// A paste built from a clipboard, its transform and where to put it.
@@ -316,6 +352,15 @@ impl<'a> PasteJob<'a> {
                 continue;
             }
             self.changes.push(position, original, block.clone());
+        }
+        for (position, biome) in self.biomes.by_ref().take(budget - spent) {
+            spent += 1;
+            let Some(original) = extent.get_biome(position) else {
+                continue;
+            };
+            if original != biome && extent.try_set_biome(position, biome).await {
+                self.changes.push_biome(position, original, biome);
+            }
         }
         if spent == budget {
             StopReason::Budget
@@ -426,6 +471,97 @@ impl<'a> ReplayJob<'a> {
     #[must_use]
     pub fn into_changes(self) -> ChangeSet {
         self.changes
+    }
+}
+
+/// `//setbiome` in progress: one biome written over positions.
+///
+/// WorldEdit's `BiomeReplace` sets the biome at every position the region visitor
+/// accepts. The world widens each of those to its 4x4x4 cell, so each cell is read and
+/// written once, at the first accepted position inside it.
+pub struct BiomeJob<'a> {
+    positions: Box<dyn Iterator<Item = BlockPos> + Send + 'a>,
+    biome: BiomeId,
+    mask: Option<Mask>,
+    seen: CellSet,
+    visited: usize,
+    changes: ChangeSet,
+}
+
+impl<'a> BiomeJob<'a> {
+    /// A job that sets `biome` at every position `positions` yields.
+    #[must_use]
+    pub fn new(positions: Box<dyn Iterator<Item = BlockPos> + Send + 'a>, biome: BiomeId) -> Self {
+        Self {
+            positions,
+            biome,
+            mask: None,
+            seen: CellSet::default(),
+            visited: 0,
+            changes: ChangeSet::new(),
+        }
+    }
+
+    /// Restricts the job to positions `mask` accepts, as FAWE does with the global mask.
+    #[must_use]
+    pub fn with_mask(mut self, mask: Mask) -> Self {
+        self.mask = Some(mask);
+        self
+    }
+
+    /// Spends up to `budget` world reads, then reports why it stopped.
+    ///
+    /// A position whose cell was already handled costs nothing, so a region without a
+    /// mask advances by up to `budget` cells rather than `budget` blocks.
+    pub async fn step(
+        &mut self,
+        extent: &mut impl WritableExtent,
+        resolver: &dyn BlockResolver,
+        budget: usize,
+    ) -> StopReason {
+        let mut spent = 0usize;
+        while spent < budget {
+            let Some(position) = self.positions.next() else {
+                return StopReason::Finished;
+            };
+            if let Some(mask) = &self.mask {
+                spent += 1;
+                let accepted = {
+                    let mut context = MaskContext::new(extent, resolver);
+                    mask.test(&mut context, position)
+                };
+                if !accepted {
+                    continue;
+                }
+            }
+            self.visited += 1;
+            if !self.seen.insert(position) {
+                continue;
+            }
+            if self.mask.is_none() {
+                spent += 1;
+            }
+            let Some(original) = extent.get_biome(position) else {
+                continue;
+            };
+            if original != self.biome && extent.try_set_biome(position, self.biome).await {
+                self.changes.push_biome(position, original, self.biome);
+            }
+        }
+        StopReason::Budget
+    }
+
+    /// How many positions the job has set the biome at, which is what WorldEdit's
+    /// `visitor.getAffected()` reports.
+    #[must_use]
+    pub fn visited(&self) -> usize {
+        self.visited
+    }
+
+    /// A copy of what the job has recorded so far.
+    #[must_use]
+    pub fn changes(&self) -> ChangeSet {
+        self.changes.clone()
     }
 }
 
@@ -734,6 +870,155 @@ mod tests {
 
     fn selection(region: CuboidRegion) -> Box<dyn Iterator<Item = BlockPos> + Send> {
         Box::new(crate::region::RegionWalker::new(region.boxed()))
+    }
+
+    /// Biome cells keyed by cell coordinates, everything else plains (0). Stone fills
+    /// `x < 4` so a block mask has something to accept.
+    #[derive(Default)]
+    struct BiomeWorld {
+        cells: std::collections::HashMap<BlockPos, BiomeId>,
+        writes: usize,
+        deny_x_from: Option<i32>,
+    }
+
+    impl Extent for BiomeWorld {
+        fn get_block(&self, position: BlockPos) -> BlockValue {
+            BlockValue::new(if position.x < 4 { 1 } else { AIR })
+        }
+
+        fn get_biome(&self, position: BlockPos) -> Option<BiomeId> {
+            Some(
+                self.cells
+                    .get(&crate::biome::cell_of(position))
+                    .copied()
+                    .unwrap_or(0),
+            )
+        }
+
+        fn min_y(&self) -> i32 {
+            -64
+        }
+
+        fn max_y(&self) -> i32 {
+            319
+        }
+
+        fn air_state(&self) -> u16 {
+            AIR
+        }
+    }
+
+    impl WritableExtent for BiomeWorld {
+        async fn try_set_block(&mut self, _: BlockPos, _: &BlockValue) -> bool {
+            false
+        }
+
+        async fn try_set_biome(&mut self, position: BlockPos, biome: BiomeId) -> bool {
+            if self.deny_x_from.is_some_and(|x| position.x >= x) {
+                return false;
+            }
+            self.writes += 1;
+            self.cells.insert(crate::biome::cell_of(position), biome);
+            true
+        }
+    }
+
+    /// A selection eight blocks wide touches two cells along X, so `//setbiome` writes
+    /// two cells however many blocks it visits, and undo and redo put them back.
+    #[test]
+    fn setting_a_biome_writes_each_cell_once_and_undoes() {
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(7, 3, 3));
+            let mut world = BiomeWorld::default();
+            let mut job = BiomeJob::new(selection(region), 5);
+            assert_eq!(
+                job.step(&mut world, &TestBlocks, usize::MAX).await,
+                StopReason::Finished
+            );
+            assert_eq!(job.visited(), 8 * 4 * 4);
+            assert_eq!(world.writes, 2);
+            let changes = job.changes();
+            assert_eq!((changes.affected(), changes.biomes_affected()), (0, 2));
+            assert_eq!(world.get_biome(BlockPos::new(6, 1, 1)), Some(5));
+
+            let mut undo = HistoryReplay::new(changes, true);
+            assert_eq!(undo.step(&mut world, 10).await, StopReason::Finished);
+            let (refused, applied) = undo.into_results();
+            assert!(refused.is_empty());
+            assert_eq!(world.get_biome(BlockPos::new(6, 1, 1)), Some(0));
+
+            let mut redo = HistoryReplay::new(applied, false);
+            assert_eq!(redo.step(&mut world, 10).await, StopReason::Finished);
+            assert_eq!(world.get_biome(BlockPos::new(0, 0, 0)), Some(5));
+            assert_eq!(world.get_biome(BlockPos::new(6, 1, 1)), Some(5));
+        });
+    }
+
+    /// Setting the biome a cell already has is not a change, and a refused write is
+    /// kept for a retry rather than dropped.
+    #[test]
+    fn biome_replays_skip_no_ops_and_keep_refusals() {
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(7, 0, 0));
+            let mut world = BiomeWorld::default();
+            let mut job = BiomeJob::new(selection(region), 0);
+            job.step(&mut world, &TestBlocks, usize::MAX).await;
+            assert!(job.changes().is_empty());
+            assert_eq!(world.writes, 0);
+
+            let mut job = BiomeJob::new(selection(region), 2);
+            job.step(&mut world, &TestBlocks, usize::MAX).await;
+            world.deny_x_from = Some(4);
+            let mut undo = HistoryReplay::new(job.changes(), true);
+            undo.step(&mut world, 10).await;
+            let (refused, applied) = undo.into_results();
+            assert_eq!(
+                (refused.biomes_affected(), applied.biomes_affected()),
+                (1, 1)
+            );
+        });
+    }
+
+    /// The global mask narrows `//setbiome` to the cells holding an accepted block, and
+    /// each masked position is a world read that counts against the budget.
+    #[test]
+    fn a_masked_biome_job_only_reaches_accepted_cells() {
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(7, 0, 0));
+            let mut world = BiomeWorld::default();
+            let mut job = BiomeJob::new(selection(region), 3).with_mask(mask("stone"));
+            for _ in 0..8 {
+                assert_eq!(
+                    job.step(&mut world, &TestBlocks, 1).await,
+                    StopReason::Budget
+                );
+            }
+            assert_eq!(
+                job.step(&mut world, &TestBlocks, 1).await,
+                StopReason::Finished
+            );
+            assert_eq!(job.visited(), 4);
+            assert_eq!(world.get_biome(BlockPos::new(0, 0, 0)), Some(3));
+            assert_eq!(world.get_biome(BlockPos::new(4, 0, 0)), Some(0));
+        });
+    }
+
+    #[test]
+    fn a_paste_writes_its_biomes_after_its_blocks() {
+        complete_edit(async {
+            let mut world = BiomeWorld::default();
+            let biomes = vec![(BlockPos::new(0, 0, 0), 4), (BlockPos::new(4, 0, 0), 0)];
+            let changes = PasteJob::new(Box::new(std::iter::empty()))
+                .with_biomes(biomes)
+                .run(&mut world)
+                .await;
+            assert_eq!(
+                changes.biomes_affected(),
+                1,
+                "the second cell was already 0"
+            );
+            assert_eq!(world.get_biome(BlockPos::new(1, 1, 1)), Some(4));
+        });
     }
 
     #[test]

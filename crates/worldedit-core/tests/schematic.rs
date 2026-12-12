@@ -12,6 +12,7 @@ use std::io::Read;
 use std::io::Write;
 
 use worldedit_core::{
+    biome::{BiomeId, BiomeResolver},
     block::{BlockResolver, BlockStateInfo, BlockValue},
     clipboard::Clipboard,
     math::BlockPos,
@@ -1007,4 +1008,133 @@ fn a_region_too_wide_for_the_format_is_refused_on_save() {
         }
         other => panic!("expected a size refusal, got {other:?}"),
     }
+}
+
+/// The biomes these tests name, by id.
+const BIOMES: [&str; 3] = ["minecraft:plains", "minecraft:desert", "minecraft:the_void"];
+
+struct Biomes;
+
+impl BiomeResolver for Biomes {
+    fn resolve_biome(&self, name: &str) -> Option<BiomeId> {
+        BIOMES
+            .iter()
+            .position(|biome| *biome == name)
+            .map(|index| index as BiomeId)
+    }
+
+    fn biome_name(&self, biome: BiomeId) -> Option<&str> {
+        BIOMES.get(biome as usize).copied()
+    }
+}
+
+/// A striped clipboard whose biome changes with X, so a transposed biome list would show.
+fn striped_with_biomes() -> Clipboard {
+    let mut clipboard = striped(2, 2, 2);
+    let biomes = (0..8).map(|index| Some((index % 2) as BiomeId)).collect();
+    clipboard.set_biomes(biomes);
+    clipboard
+}
+
+/// Biomes go out as a version 3 `Biomes` section and come back on the same blocks.
+#[test]
+fn biomes_survive_a_round_trip() {
+    let clipboard = striped_with_biomes();
+    let bytes = schematic::write_with_biomes(&clipboard, &name_of, &Biomes).expect("written");
+    let document = nbt::read(&plain_of(&bytes)).expect("parsed");
+    let section = compound_at(compound_at(&document, "Schematic"), "Biomes");
+    assert_eq!(compound_at(section, "Palette").len(), 2);
+
+    let restored = schematic::read_with_biomes(&bytes, &Registry, &Biomes).expect("read");
+    for x in 0..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                let position = BlockPos::new(x, y, z);
+                assert_eq!(
+                    restored.biome_at(position),
+                    Some(x as BiomeId),
+                    "{position:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        !schematic::read(&bytes, &Registry)
+            .expect("read")
+            .has_biomes(),
+        "a caller that did not ask for biomes does not get them"
+    );
+}
+
+/// A clipboard without biomes writes no section, so a reader is not told every block
+/// is in some biome it never had.
+#[test]
+fn a_clipboard_without_biomes_writes_no_biome_section() {
+    let bytes =
+        schematic::write_with_biomes(&striped(2, 2, 2), &name_of, &Biomes).expect("written");
+    let document = nbt::read(&plain_of(&bytes)).expect("parsed");
+    assert!(compound_at(&document, "Schematic").get("Biomes").is_none());
+}
+
+/// Version 2 stores one biome per column, and every block in the column takes it.
+#[test]
+fn version_2_column_biomes_fill_every_height() {
+    let mut schematic = v2_fixture();
+    schematic.insert(
+        "BiomePalette".into(),
+        Value::Compound(nbt::Compound::from([
+            ("minecraft:plains".into(), Value::Int(0)),
+            ("minecraft:desert".into(), Value::Int(1)),
+        ])),
+    );
+    // Columns (x, z): (0, 0) plains, (1, 0) desert, (0, 1) desert, (1, 1) plains.
+    schematic.insert("BiomeData".into(), Value::ByteArray(vec![0, 1, 1, 0]));
+    let clipboard =
+        schematic::read_with_biomes(&encode_fixture(schematic), &Registry, &Biomes).unwrap();
+    for y in 0..2 {
+        assert_eq!(clipboard.biome_at(BlockPos::new(10, 20 + y, 30)), Some(0));
+        assert_eq!(clipboard.biome_at(BlockPos::new(11, 20 + y, 30)), Some(1));
+        assert_eq!(clipboard.biome_at(BlockPos::new(10, 20 + y, 31)), Some(1));
+        assert_eq!(clipboard.biome_at(BlockPos::new(11, 20 + y, 31)), Some(0));
+    }
+}
+
+/// A biome this server does not have leaves its blocks without a biome, and the rest of
+/// the schematic still loads.
+#[test]
+fn an_unknown_biome_is_skipped_rather_than_failing_the_load() {
+    let clipboard = striped_with_biomes();
+    let bytes = schematic::write_with_biomes(&clipboard, &name_of, &Biomes).expect("written");
+    let document = nbt::read(&plain_of(&bytes)).expect("parsed");
+    let mut schematic = compound_at(&document, "Schematic").clone();
+    let mut section = compound_at(&schematic, "Biomes").clone();
+    let mut palette = compound_at(&section, "Palette").clone();
+    let desert = palette
+        .remove("minecraft:desert")
+        .expect("desert is in the palette");
+    palette.insert("example:unknown".into(), desert);
+    section.insert("Palette".into(), Value::Compound(palette));
+    schematic.insert("Biomes".into(), Value::Compound(section));
+
+    let restored =
+        schematic::read_with_biomes(&encode_fixture(schematic), &Registry, &Biomes).unwrap();
+    assert_eq!(restored.biome_at(BlockPos::new(0, 0, 0)), Some(0));
+    assert_eq!(restored.biome_at(BlockPos::new(1, 0, 0)), None);
+    assert_eq!(
+        restored.block_at(BlockPos::new(1, 0, 0)).map(|b| b.state),
+        Some(FIRST_NAMED + 1)
+    );
+}
+
+/// Biome data that runs past the schematic is damage, not something to guess about.
+#[test]
+fn biome_data_of_the_wrong_length_is_refused() {
+    let clipboard = striped_with_biomes();
+    let bytes = schematic::write_with_biomes(&clipboard, &name_of, &Biomes).expect("written");
+    let document = nbt::read(&plain_of(&bytes)).expect("parsed");
+    let mut schematic = compound_at(&document, "Schematic").clone();
+    let mut section = compound_at(&schematic, "Biomes").clone();
+    section.insert("Data".into(), Value::ByteArray(vec![0; 9]));
+    schematic.insert("Biomes".into(), Value::Compound(section));
+    assert!(schematic::read_with_biomes(&encode_fixture(schematic), &Registry, &Biomes).is_err());
 }
