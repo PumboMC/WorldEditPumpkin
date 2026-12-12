@@ -6,7 +6,7 @@ use pumpkin_plugin_api::{
     World as PumpkinWorld,
     world::{
         BlockFlags, BlockPos as WitBlockPos, block_state_to_info, get_all_blocks,
-        get_block_state_by_id, resolve_block_state,
+        get_block_state_by_id, get_blocks_in_tag, resolve_block_state,
     },
 };
 // `Registry` needs no world handle, so a name can be resolved without one.
@@ -203,6 +203,12 @@ impl BlockResolver for Registry {
 
     fn block_name(&self, state: u16) -> Option<&str> {
         block_name(state)
+    }
+
+    /// The host answers an unknown tag with an empty list, so empty means unknown.
+    fn blocks_in_tag(&self, tag: &str) -> Option<Vec<String>> {
+        let blocks = get_blocks_in_tag(tag);
+        (!blocks.is_empty()).then_some(blocks)
     }
 }
 

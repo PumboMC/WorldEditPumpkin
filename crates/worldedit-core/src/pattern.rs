@@ -132,6 +132,8 @@ pub enum PatternError {
     },
     /// Every entry had a weight of zero, so nothing could ever be chosen.
     ZeroWeight,
+    /// A block tag the server does not have, or one with no blocks in it.
+    UnknownTag(String),
     /// The pattern uses a feature this plugin does not implement.
     Unsupported(&'static str),
 }
@@ -158,6 +160,8 @@ impl std::fmt::Display for PatternError {
                 formatter,
                 "Every pattern in the list has a zero weight, so none of them could be chosen."
             ),
+            // `worldedit.error.unknown-tag`.
+            Self::UnknownTag(tag) => write!(formatter, "Tag name '{tag}' was not recognized."),
             Self::Unsupported(what) => write!(formatter, "{what} is not supported."),
         }
     }
@@ -303,7 +307,31 @@ fn parse_body(body: &str, resolver: &dyn BlockResolver) -> Result<Pattern, Patte
         // after `=` is the expression.
         return Err(PatternError::Unsupported("an `=` expression pattern"));
     }
+    if let Some(tag) = body.trim().strip_prefix("##") {
+        return tag_pattern(tag, resolver);
+    }
     parse_block(body, resolver)
+}
+
+/// `##tag`: the default state of a random block from the tag, each equally likely,
+/// which is `BlockCategoryPatternParser`.
+fn tag_pattern(tag: &str, resolver: &dyn BlockResolver) -> Result<Pattern, PatternError> {
+    if tag.starts_with('*') {
+        return Err(PatternError::Unsupported("a `##*` every-state tag pattern"));
+    }
+    let tag = tag.to_ascii_lowercase();
+    let mut entries: Vec<(Pattern, f64)> = Vec::new();
+    for name in resolver.blocks_in_tag(&tag).unwrap_or_default() {
+        let state = resolver
+            .resolve(&name, &[])
+            .ok_or_else(|| PatternError::UnknownBlock { name: name.clone() })?;
+        entries.push((Pattern::Single(BlockValue::new(state)), 1.0));
+    }
+    match entries.len() {
+        0 => Err(PatternError::UnknownTag(tag)),
+        1 => Ok(entries.remove(0).0),
+        _ => Ok(Pattern::Random(entries)),
+    }
 }
 
 /// Strips one balanced `[...]` from around the whole text, if it is one.
@@ -476,6 +504,35 @@ mod tests {
         fn block_name(&self, _state: u16) -> Option<&str> {
             None
         }
+
+        fn blocks_in_tag(&self, tag: &str) -> Option<Vec<String>> {
+            match tag {
+                "base_stone_overworld" => Some(vec!["stone".to_string(), "dirt".to_string()]),
+                "dirt" => Some(vec!["dirt".to_string()]),
+                _ => None,
+            }
+        }
+    }
+
+    /// `##tag` picks the default state of one of the tag's blocks, each equally likely.
+    #[test]
+    fn a_tag_pattern_is_an_equal_choice_of_its_blocks() {
+        assert_eq!(
+            entries("##base_stone_overworld"),
+            vec![
+                (Pattern::Single(BlockValue::new(1)), 1.0),
+                (Pattern::Single(BlockValue::new(2)), 1.0)
+            ]
+        );
+        assert_eq!(ok("##DIRT"), Pattern::Single(BlockValue::new(2)));
+        assert_eq!(
+            parse("##flurb", &TestBlocks),
+            Err(PatternError::UnknownTag("flurb".to_string()))
+        );
+        assert!(matches!(
+            parse("##*dirt", &TestBlocks),
+            Err(PatternError::Unsupported(_))
+        ));
     }
 
     fn ok(input: &str) -> Pattern {

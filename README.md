@@ -11,6 +11,7 @@ Built for Pumpkin **0.3.0+26.4-26.70**. Install `worldedit_pumpkin.wasm` in the 
 - Select regions with `//wand`, `//pos1` and `//pos2`.
 - Edit blocks with commands such as `//set`, `//replace`, `//walls`, `//move` and `//stack`.
 - Use shapes, masks, patterns, brushes, clipboard operations, undo and redo.
+- Match or place the blocks of a block tag with `##tag`, such as `//replace ##logs stone` or `//set ##wool`.
 - Load Sponge schematic v2 and v3 files and save Sponge v3 files, including biomes.
 - Set and inspect biomes, and copy and paste them with the clipboard.
 - Share selections and check edits against compatible WorldGuard for Pumpkin builds.
