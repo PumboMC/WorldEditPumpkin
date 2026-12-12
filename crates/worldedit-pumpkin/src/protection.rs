@@ -34,7 +34,7 @@ fn request(
     Some(out)
 }
 
-pub fn allows(
+pub async fn allows(
     player: Option<&str>,
     level: &str,
     dimension: &str,
@@ -49,7 +49,7 @@ pub fn allows(
     else {
         return false;
     };
-    matches!(pumpkin_plugin_api::ipc::send_ipc_message("worldguard", &message), Ok(Ok(answer)) if answer == [1, 1])
+    matches!(pumpkin_plugin_api::ipc::send_ipc_message("worldguard".to_owned(), message).await, Ok(Ok(answer)) if answer == [1, 1])
 }
 
 #[cfg(test)]

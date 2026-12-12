@@ -22,7 +22,7 @@
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Result,
     events::{
-        BlockBreakEvent, EventData, EventHandler, EventPriority, PlayerInteractEvent,
+        BlockBreakEvent, EventHandler, EventPriority, EventRef, PlayerInteractEvent,
         PlayerLeaveEvent,
     },
     scheduler::schedule_repeating_task,
@@ -88,7 +88,7 @@ impl Plugin for WorldEdit {
         }
     }
 
-    fn handle_ipc_message(
+    async fn handle_ipc_message(
         &self,
         sender: pumpkin_plugin_api::ipc::PluginId,
         message: pumpkin_plugin_api::ipc::IpcMessage,
@@ -106,7 +106,7 @@ impl Plugin for WorldEdit {
         Ok(wgipc::handle(&request))
     }
 
-    fn on_load(&self, context: Context) -> Result<()> {
+    async fn on_load(&self, context: Context) -> Result<()> {
         let folder = config::data_folder(&context);
 
         // The shipped config is written once and never rewritten, so an admin's
@@ -141,7 +141,7 @@ impl Plugin for WorldEdit {
 
         // A player who leaves takes their selection and history with them, matching
         // FAWE's `history.delete-on-logout`, which is true by default.
-        register_events(&context)?;
+        register_events(&context);
 
         // The nodes before the commands: a command whose node was refused is
         // registered but invisible to everybody, operators included.
@@ -153,7 +153,9 @@ impl Plugin for WorldEdit {
             // Each tree gets the one node the host will attach, which is the coarse
             // category check. The finer per-subcommand check is inside the handler;
             // see the commands module for why that is the only option on this host.
-            context.register_command(entry.command, entry.node);
+            context
+                .register_command(entry.command, entry.node.to_owned())
+                .await;
         }
 
         // One tick, so an edit spends `blocks-per-tick` per server tick rather than
@@ -177,7 +179,7 @@ impl Plugin for WorldEdit {
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> Result<()> {
+    async fn on_unload(&self, _context: Context) -> Result<()> {
         // The scheduler task is cancelled rather than left to fire into a plugin that
         // is gone. A queued edit that never finishes is dropped with it: the change
         // set was only half written and was never recorded, so `//undo` cannot have
@@ -198,13 +200,13 @@ impl Plugin for WorldEdit {
 struct OnLeave;
 
 impl EventHandler<PlayerLeaveEvent> for OnLeave {
-    fn handle(
+    async fn handle(
         &self,
         _server: pumpkin_plugin_api::Server,
-        event: EventData<PlayerLeaveEvent>,
-    ) -> EventData<PlayerLeaveEvent> {
+        handle: EventRef<'_, PlayerLeaveEvent>,
+    ) {
+        let Ok(event) = handle.get() else { return };
         state::forget(&event.player.get_name());
-        event
     }
 }
 
@@ -217,11 +219,12 @@ const WAND_REACH: f64 = 100.0;
 struct OnWandClick;
 
 impl EventHandler<PlayerInteractEvent> for OnWandClick {
-    fn handle(
+    async fn handle(
         &self,
         _server: pumpkin_plugin_api::Server,
-        mut event: EventData<PlayerInteractEvent>,
-    ) -> EventData<PlayerInteractEvent> {
+        handle: EventRef<'_, PlayerInteractEvent>,
+    ) {
+        let Ok(mut event) = handle.get() else { return };
         // A Bedrock client never produces a *block* click. Its use-item-on packet is turned
         // straight into a block placement and never reaches a plugin, so the only interact
         // event it raises is the air one, and that carries no position. The block the
@@ -238,7 +241,7 @@ impl EventHandler<PlayerInteractEvent> for OnWandClick {
             // also the only thing a left click produces besides the break itself, which
             // `OnWandBreak` handles. Tracing for it here would turn every idle swing into
             // a selection point.
-            return event;
+            return;
         }
 
         let position = match event.clicked_pos {
@@ -247,18 +250,17 @@ impl EventHandler<PlayerInteractEvent> for OnWandClick {
                 let Some(target) = event.player.ray_trace_block(WAND_REACH, false) else {
                     // Aiming at nothing is not something a player needs telling about: it
                     // is indistinguishable, to them, from aiming past the world.
-                    return event;
+                    return;
                 };
                 world::from_wit(target.pos)
             }
         };
 
         let name = event.player.get_name();
-        let held = event
-            .player
-            .get_inventory()
-            .get_item_in_hand(Hand::Right)
-            .map(|stack| stack.get_registry_key());
+        let held = match event.player.get_inventory().get_item_in_hand(Hand::Right) {
+            Some(stack) => Some(stack.get_registry_key().await),
+            None => None,
+        };
 
         let tick = jobs::now();
         let outcome = state::sessions().with(&name, |session| {
@@ -322,27 +324,32 @@ impl EventHandler<PlayerInteractEvent> for OnWandClick {
             // them is what invites one of them to grow a message later.
             Outcome::NotAWand => {}
         }
-        event
+        if event.cancelled
+            && let Err(error) = handle.set(event)
+        {
+            warn!(%error, "could not cancel an event handled by WorldEdit");
+        }
     }
 }
 
 struct OnWandBreak;
 
 impl EventHandler<BlockBreakEvent> for OnWandBreak {
-    fn handle(
+    async fn handle(
         &self,
         _server: pumpkin_plugin_api::Server,
-        mut event: EventData<BlockBreakEvent>,
-    ) -> EventData<BlockBreakEvent> {
+        handle: EventRef<'_, BlockBreakEvent>,
+    ) {
+        let Ok(mut event) = handle.get() else { return };
         // A block broken by a piston or a creeper is nobody's selection point.
         let Some(player) = event.player.as_ref() else {
-            return event;
+            return;
         };
         let name = player.get_name();
-        let held = player
-            .get_inventory()
-            .get_item_in_hand(Hand::Right)
-            .map(|stack| stack.get_registry_key());
+        let held = match player.get_inventory().get_item_in_hand(Hand::Right) {
+            Some(stack) => Some(stack.get_registry_key().await),
+            None => None,
+        };
         let position = world::from_wit(event.block_pos);
         let tick = jobs::now();
 
@@ -380,7 +387,11 @@ impl EventHandler<BlockBreakEvent> for OnWandBreak {
                 state::sessions().with(&name, |s| commands::wand_summary(s, position, true));
             say(player, &summary);
         }
-        event
+        if event.cancelled
+            && let Err(error) = handle.set(event)
+        {
+            warn!(%error, "could not cancel an event handled by WorldEdit");
+        }
     }
 }
 
@@ -439,11 +450,12 @@ fn same_item(held: &str, wand: &str) -> bool {
 struct OnBrushClick;
 
 impl EventHandler<PlayerInteractEvent> for OnBrushClick {
-    fn handle(
+    async fn handle(
         &self,
         _server: pumpkin_plugin_api::Server,
-        mut event: EventData<PlayerInteractEvent>,
-    ) -> EventData<PlayerInteractEvent> {
+        handle: EventRef<'_, PlayerInteractEvent>,
+    ) {
+        let Ok(mut event) = handle.get() else { return };
         // Same reason the wand handler traces: Bedrock reports this click as an *air* click
         // with no position, because its use-item-on packet is turned into a block placement
         // before any plugin sees it. `RightClickBlock` exists only on the Java path, so
@@ -453,30 +465,29 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
             event.action,
             InteractAction::RightClickBlock | InteractAction::RightClickAir
         ) {
-            return event;
+            return;
         }
         let name = event.player.get_name();
 
         let equipped = state::sessions().with(&name, |session| session.brush().cloned());
         let Some(brush) = equipped else {
-            return event;
+            return;
         };
         // A wand click is a deliberate selection; it is not also a brush stroke. The test is
         // the *item in hand*, not whether the player has ever run `//wand`: there is no way
         // to put the wand down, so testing the session meant one `//wand` silently disabled
         // brushes for that player for the rest of the session, even after they dropped it.
-        let held = event
-            .player
-            .get_inventory()
-            .get_item_in_hand(Hand::Right)
-            .map(|stack| stack.get_registry_key());
+        let held = match event.player.get_inventory().get_item_in_hand(Hand::Right) {
+            Some(stack) => Some(stack.get_registry_key().await),
+            None => None,
+        };
         let holding_wand = state::sessions().with(&name, |session| {
             session
                 .wand()
                 .is_some_and(|wand| same_item(held.as_deref().unwrap_or_default(), wand))
         });
         if holding_wand {
-            return event;
+            return;
         }
 
         let settings = state::config();
@@ -484,7 +495,7 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
             // Looking at nothing is not an error the player needs telling about: they
             // aimed past the world, which is as far as they can tell is the same as aiming
             // past a wall. Cancelling anyway would swallow the swing.
-            return event;
+            return;
         };
         let centre = world::from_wit(target.pos);
 
@@ -546,7 +557,7 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
                     // right: writing blocks with a pattern nobody can name would be worse
                     // than doing nothing.
                     error!("{name}'s brush names a pattern that no longer resolves: {problem}");
-                    return event;
+                    return;
                 }
             }
         }
@@ -590,7 +601,11 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
             );
             event.cancelled = true;
         }
-        event
+        if event.cancelled
+            && let Err(error) = handle.set(event)
+        {
+            warn!(%error, "could not cancel an event handled by WorldEdit");
+        }
     }
 }
 
@@ -605,67 +620,20 @@ const BRUSH_REACH: f64 = 100.0;
 /// Registers the leave handler.
 ///
 /// Separate from `on_load` so the wiring is in one place and readable.
-fn register_events(context: &Context) -> Result<()> {
-    let leave = match context.register_event_handler::<PlayerLeaveEvent, _>(
-        OnLeave,
+fn register_events(context: &Context) {
+    context.register_event_handler::<PlayerLeaveEvent, _>(OnLeave, EventPriority::Normal, false);
+    context.register_event_handler::<BlockBreakEvent, _>(OnWandBreak, EventPriority::Normal, true);
+    // The wand runs first. Both handlers can suppress the interaction they consume.
+    context.register_event_handler::<PlayerInteractEvent, _>(
+        OnWandClick,
         EventPriority::Normal,
-        false,
-    ) {
-        Ok(id) => {
-            info!("registered the leave handler as {id}");
-            Ok(())
-        }
-        Err(error) => Err(format!("could not register the leave handler: {error}")),
-    };
-    // Blocking, unlike the others: this is the only thing on this host that can stop a
-    // left click from breaking the block, and it cannot do that unless it is allowed to
-    // write `cancelled` back.
-    let mut last = leave;
-    last = last.and(
-        match context.register_event_handler::<BlockBreakEvent, _>(
-            OnWandBreak,
-            EventPriority::Normal,
-            true,
-        ) {
-            Ok(id) => {
-                info!("registered the wand break handler as {id}");
-                Ok(())
-            }
-            Err(error) => Err(format!(
-                "could not register the wand break handler: {error}"
-            )),
-        },
+        true,
     );
-    // Two handlers on one event, so both are registered and the host calls them in
-    // registration order. `OnWandClick` is registered first deliberately: a wand click
-    // sets a selection point, and a brush stroke under the same click would silently
-    // change the block the selection was just made against. See `OnBrushClick`.
-    last = last.and(
-        match context.register_event_handler::<PlayerInteractEvent, _>(
-            OnWandClick,
-            EventPriority::Normal,
-            false,
-        ) {
-            Ok(id) => {
-                info!("registered the wand handler as {id}");
-                Ok(())
-            }
-            Err(error) => Err(format!("could not register the wand handler: {error}")),
-        },
+    context.register_event_handler::<PlayerInteractEvent, _>(
+        OnBrushClick,
+        EventPriority::Normal,
+        true,
     );
-    last.and(
-        match context.register_event_handler::<PlayerInteractEvent, _>(
-            OnBrushClick,
-            EventPriority::Normal,
-            false,
-        ) {
-            Ok(id) => {
-                info!("registered the brush handler as {id}");
-                Ok(())
-            }
-            Err(error) => Err(format!("could not register the brush handler: {error}")),
-        },
-    )
 }
 
 // The `init-plugin` export the host looks for. Gated to `wasm32` so a host-target
