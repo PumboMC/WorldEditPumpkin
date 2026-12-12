@@ -60,7 +60,6 @@ use crate::{
         number, optional_integer, optional_number, optional_word, quotable, require, single_word,
         suggest_blocks, suggest_words, text, word,
     },
-    config::Config,
     jobs::{self, Caption},
     nodes,
     session::Session,
@@ -219,12 +218,12 @@ fn root(spec: &Spec, name: &str) -> Vec<Root> {
         .collect()
 } // ## Plumbing 
 /// The sender's world, as something the engine can read and write.
-fn here(sender: &CommandSender, settings: &Config) -> Result<PumpkinExtent, String> {
+fn here(sender: &CommandSender) -> Result<PumpkinExtent, String> {
     let world = Sender::of(sender)
         .world
         .ok_or_else(|| missing_world().to_string())?;
 
-    Ok(PumpkinExtent::new(world, settings.world_height).with_actor(&sender.get_name()))
+    Ok(PumpkinExtent::new(world).with_actor(&sender.get_name()))
 }
 /// The world the player is standing in, as a handle.
 fn standing_in(sender: &CommandSender) -> Result<PumpkinWorld, String> {
@@ -847,9 +846,7 @@ impl Sub for Overlay {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -908,9 +905,7 @@ impl Sub for Naturalize {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -972,7 +967,7 @@ impl Sub for Naturalize {
 
             jobs::enqueue_edit(
                 &player,
-                here(sender, &settings)?,
+                here(sender)?,
                 Box::new(positions.into_iter()),
                 pattern,
                 None,
@@ -996,9 +991,7 @@ impl Sub for Fill {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let radius = number(args, "radius")?.max(1.0);
 
@@ -1048,9 +1041,7 @@ impl Sub for FillRaise {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let radius = number(args, "radius")?.max(1.0);
 
@@ -1131,9 +1122,7 @@ impl<const ABOVE: bool> Sub for Remove<ABOVE> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         // Clamped to at least one, matching FAWE: a size of zero is not a cuboid and the
 
@@ -1691,9 +1680,7 @@ impl Sub for Count {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1729,9 +1716,7 @@ impl Sub for Chunk {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let position = feet(sender)?;
 
@@ -1768,9 +1753,7 @@ impl Sub for Set {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1806,9 +1789,7 @@ impl Sub for Air {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1832,9 +1813,7 @@ impl Sub for Replace {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1874,9 +1853,7 @@ impl Sub for Center {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1898,9 +1875,7 @@ impl Sub for Walls {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1922,9 +1897,7 @@ impl Sub for Faces {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1949,9 +1922,7 @@ impl<const HOLLOW: bool> Sub for Sphere<HOLLOW> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let center = feet(sender)?;
 
@@ -1993,9 +1964,7 @@ impl<const HOLLOW: bool> Sub for Cyl<HOLLOW> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let center = feet(sender)?;
 
@@ -2057,9 +2026,7 @@ impl Sub for Line {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -2089,9 +2056,7 @@ impl Sub for Copy {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -2134,9 +2099,7 @@ impl Sub for Cut {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -2188,9 +2151,7 @@ impl Sub for Paste {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let where_to = anchor(sender, args, "position")?;
 
@@ -2460,9 +2421,7 @@ impl Sub for Gmask {
             }
 
             Some(text) => {
-                let settings = state::config();
-
-                let extent = here(sender, &settings)?;
+                let extent = here(sender)?;
 
                 let mask = mask_of(&text, extent.registry(), &extent)?;
 
@@ -2605,14 +2564,12 @@ impl Sub for Schem {
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let sub = word(args, "action")?;
 
-        let settings = state::config();
-
         match sub.as_str() {
-            "save" => schem_save(sender, args, &settings),
+            "save" => schem_save(sender, args),
 
-            "load" => schem_load(sender, args, &settings, false),
+            "load" => schem_load(sender, args, false),
 
-            "paste" => schem_load(sender, args, &settings, true),
+            "paste" => schem_load(sender, args, true),
 
             "list" => schem_list(),
 
@@ -2665,10 +2622,10 @@ fn schem_path(name: &str) -> Result<std::path::PathBuf, String> {
     Ok(schem_folder().join(file))
 }
 /// `//schem save <file>`
-fn schem_save(sender: &CommandSender, args: &ConsumedArgs, settings: &Config) -> Said {
+fn schem_save(sender: &CommandSender, args: &ConsumedArgs) -> Said {
     let region = selection(sender)?;
 
-    let extent = here(sender, settings)?;
+    let extent = here(sender)?;
 
     // FAWE anchors a saved schematic at the player by default, which is what makes a
 
@@ -2717,15 +2674,7 @@ fn schem_save(sender: &CommandSender, args: &ConsumedArgs, settings: &Config) ->
 /// `load` leaves the schematic on the clipboard for a later `//paste`, which is what
 /// FAWE's `//schem load` does. `paste` does the paste in the same step, which saves a
 /// round trip but is not a WorldEdit command.
-fn schem_load(
-    sender: &CommandSender,
-
-    args: &ConsumedArgs,
-
-    settings: &Config,
-
-    paste_now: bool,
-) -> Said {
+fn schem_load(sender: &CommandSender, args: &ConsumedArgs, paste_now: bool) -> Said {
     let player = sender.get_name();
 
     let path = schem_path(&word(args, "file")?)?;
@@ -2733,7 +2682,7 @@ fn schem_load(
     let bytes = std::fs::read(&path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
 
-    let extent = here(sender, settings)?;
+    let extent = here(sender)?;
 
     let clipboard = worldedit_core::schematic::read(&bytes, extent.registry())
         .map_err(|problem| problem.to_string())?;
@@ -2823,9 +2772,7 @@ impl Sub for Hollow {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -2915,9 +2862,7 @@ impl Sub for ReplaceNear {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let radius = integer(args, "radius")?.max(1);
 
@@ -2971,9 +2916,7 @@ impl Sub for Up {
             .as_player()
             .ok_or_else(|| "Moved up {distance} block(s) to {}.".to_string())?;
 
-        let settings = state::config();
-
-        let mut extent = here(sender, &settings)?;
+        let mut extent = here(sender)?;
 
         let (x, y, z) = player.get_position();
 
@@ -3017,11 +2960,9 @@ impl Sub for Move {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
         let world = standing_in(sender)?;
 
-        let extent = PumpkinExtent::new(world, settings.world_height);
+        let extent = PumpkinExtent::new(world);
 
         let region = selection(sender)?;
 
@@ -3090,7 +3031,7 @@ impl Sub for Move {
 
         jobs::enqueue_paste(
             &player,
-            PumpkinExtent::new(standing_in(sender)?, settings.world_height),
+            PumpkinExtent::new(standing_in(sender)?),
             Box::new(steps.into_iter()),
             limit_for(&player),
         );
@@ -3110,9 +3051,7 @@ impl Sub for Stack {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -3223,9 +3162,7 @@ impl<const HOLLOW: bool> Sub for Pyramid<HOLLOW> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let size = integer(args, "size")?;
 
@@ -3263,9 +3200,7 @@ impl<const HOLLOW: bool> Sub for Cone<HOLLOW> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let height = present(args, "height").then(|| integer(args, "height"));
 
@@ -3343,7 +3278,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             // The pattern is resolved now rather than on the click so a typo is reported
 
@@ -3394,7 +3329,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3423,7 +3358,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3483,7 +3418,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3508,7 +3443,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3554,7 +3489,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3594,7 +3529,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3655,9 +3590,7 @@ impl Sub for Info {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let position = anchor(sender, args, "position")?;
 

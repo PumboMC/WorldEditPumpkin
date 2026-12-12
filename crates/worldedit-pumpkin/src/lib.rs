@@ -168,12 +168,11 @@ impl Plugin for WorldEdit {
         let settings = state::config();
         info!(
             "{PLUGIN} {} loaded: {command_count} command(s), {node_count} permission node(s), \
-             history-size {}, block-limit {}, blocks-per-tick {}, world-height {}",
+             history-size {}, block-limit {}, blocks-per-tick {}",
             env!("CARGO_PKG_VERSION"),
             settings.history_size,
             settings.block_limit().unwrap_or(0),
             settings.blocks_per_tick,
-            settings.world_height,
         );
 
         Ok(())
@@ -507,7 +506,7 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
         // before the queue is handed an extent of its own: the queue needs ownership, and
         // the world handle inside is not `Clone`.
         let (writes, pattern_text) = {
-            let extent = world::PumpkinExtent::new(event.player.get_world(), settings.world_height);
+            let extent = world::PumpkinExtent::new(event.player.get_world());
             let probe = brush::probe_of(&extent);
             let steps = state::sessions().with(&name, |session| {
                 session
@@ -535,7 +534,7 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
         let blocks = writes.total();
 
         if let Some(text) = &pattern_text {
-            let extent = world::PumpkinExtent::new(event.player.get_world(), settings.world_height);
+            let extent = world::PumpkinExtent::new(event.player.get_world());
             match worldedit_core::pattern::parse(text, extent.registry()) {
                 Ok(pattern) => {
                     // A pattern brush fills every position its geometry chose, and
@@ -566,7 +565,7 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
         // clear is its own edit. Queued after the fill so a stroke's blocks read in the
         // order they were decided.
         if !writes.air.is_empty() {
-            let extent = world::PumpkinExtent::new(event.player.get_world(), settings.world_height);
+            let extent = world::PumpkinExtent::new(event.player.get_world());
             let air = worldedit_core::pattern::parse("minecraft:air", extent.registry())
                 .expect("a server that cannot resolve air cannot run a world");
             jobs::enqueue_edit(
@@ -581,7 +580,7 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
         }
 
         if !writes.paste.is_empty() {
-            let extent = world::PumpkinExtent::new(event.player.get_world(), settings.world_height);
+            let extent = world::PumpkinExtent::new(event.player.get_world());
             jobs::enqueue_paste(&name, extent, Box::new(writes.paste.into_iter()), limit);
             queued = true;
         }

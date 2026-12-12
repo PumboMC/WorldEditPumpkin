@@ -206,20 +206,20 @@ impl BlockResolver for Registry {
 }
 
 impl PumpkinExtent {
-    /// Wraps a world, taking its height from configuration.
+    /// Wraps a world, taking its floor and height from the dimension.
     ///
-    /// The plugin WIT exposes `get-min-y` but not `get-max-y`, so the ceiling has to
-    /// come from configuration rather than from the host. See the README's "Known
-    /// gaps" section.
+    /// The height is the dimension's own, so the nether's 256 and a datapack's custom
+    /// height both clip edits at the real ceiling.
     #[must_use]
-    pub fn new(world: PumpkinWorld, world_height: i32) -> Self {
+    pub fn new(world: PumpkinWorld) -> Self {
         let min_y = world.get_min_y();
+        let height = i32::try_from(world.get_height()).unwrap_or(i32::MAX);
         let level = world.get_name();
         let dimension = world.get_dimension();
         Self {
             world,
             min_y,
-            max_y: min_y + world_height - 1,
+            max_y: min_y.saturating_add(height).saturating_sub(1),
             air: 0,
             registry: Registry::new(),
             actor: None,

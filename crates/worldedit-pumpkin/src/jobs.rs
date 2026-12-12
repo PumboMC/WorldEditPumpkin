@@ -432,8 +432,7 @@ impl ReplayPending {
                 return true;
             };
             self.active = Some(ReplayActive {
-                extent: PumpkinExtent::new(world, state::config().world_height)
-                    .with_actor(&self.player),
+                extent: PumpkinExtent::new(world).with_actor(&self.player),
                 job: HistoryReplay::new(changes, self.undo),
             });
         }
