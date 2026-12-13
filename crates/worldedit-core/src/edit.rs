@@ -879,6 +879,7 @@ mod tests {
         cells: std::collections::HashMap<BlockPos, BiomeId>,
         writes: usize,
         deny_x_from: Option<i32>,
+        unloaded_from: Option<i32>,
     }
 
     impl Extent for BiomeWorld {
@@ -887,6 +888,9 @@ mod tests {
         }
 
         fn get_biome(&self, position: BlockPos) -> Option<BiomeId> {
+            if self.unloaded_from.is_some_and(|x| position.x >= x) {
+                return None;
+            }
             Some(
                 self.cells
                     .get(&crate::biome::cell_of(position))
@@ -1000,6 +1004,53 @@ mod tests {
             assert_eq!(job.visited(), 4);
             assert_eq!(world.get_biome(BlockPos::new(0, 0, 0)), Some(3));
             assert_eq!(world.get_biome(BlockPos::new(4, 0, 0)), Some(0));
+        });
+    }
+
+    /// A cell whose biome cannot be read is skipped rather than treated as plains,
+    /// and nothing is written or recorded for it.
+    #[test]
+    fn a_biome_that_cannot_be_read_is_not_written_or_recorded() {
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(7, 0, 0));
+            let mut world = BiomeWorld {
+                unloaded_from: Some(4),
+                ..BiomeWorld::default()
+            };
+            let mut job = BiomeJob::new(selection(region), 3);
+            assert_eq!(
+                job.step(&mut world, &TestBlocks, usize::MAX).await,
+                StopReason::Finished
+            );
+            let changes = job.changes();
+            assert_eq!(changes.biomes_affected(), 1);
+            assert!(
+                changes
+                    .biome_changes()
+                    .iter()
+                    .all(|change| change.position.x < 4),
+                "the unloaded cell was recorded as changed"
+            );
+            assert_eq!(world.writes, 1, "only the loaded cell is written");
+        });
+    }
+
+    /// A paste writes no biome for a cell it could not read, which is what keeps an
+    /// ignored write out of the history that undoes it.
+    #[test]
+    fn a_paste_skips_a_biome_it_cannot_read() {
+        complete_edit(async {
+            let mut world = BiomeWorld {
+                unloaded_from: Some(4),
+                ..BiomeWorld::default()
+            };
+            let biomes = vec![(BlockPos::new(0, 0, 0), 4), (BlockPos::new(4, 0, 0), 5)];
+            let changes = PasteJob::new(Box::new(std::iter::empty()))
+                .with_biomes(biomes)
+                .run(&mut world)
+                .await;
+            assert_eq!(changes.biomes_affected(), 1);
+            assert_eq!(world.get_biome(BlockPos::new(4, 0, 0)), None);
         });
     }
 
