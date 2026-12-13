@@ -18,10 +18,12 @@ use pumpkin_plugin_api::{
 /// The plugin name, and therefore the only namespace this plugin may register.
 pub const NAMESPACE: &str = crate::PLUGIN;
 
-/// Gates `/worldedit`, `/we`, `//*` and their aliases.
+/// Gates the `/worldedit` root and its aliases.
 ///
 /// Spelled as literals because `concat!` needs literals, not consts. The test
-/// below is what ties these strings back to [`NAMESPACE`].
+/// below is what ties these strings back to [`NAMESPACE`]. The `//name` shorthands
+/// are separate roots, each gated by its own category node such as [`EDIT`] or
+/// [`BIOME_SET`], so they do not need this one.
 pub const USE: &str = "WorldEdit:use";
 
 /// The selection commands: `//pos1`, `//size`, `//outset` and the rest.

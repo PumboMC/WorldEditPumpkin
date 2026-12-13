@@ -23,10 +23,11 @@
 //!
 //! ## Where the permission checks live
 //!
-//! `context.register_command` attaches exactly one node to a whole tree, so
-//! [`nodes::USE`] gates `/worldedit` and every `//` root, and each subcommand checks
-//! its own category node ([`nodes::EDIT`], [`nodes::SHAPE`] and so on) inside its
-//! handler. Per-node permission is not an option: `command-node.require-with-handler-id`
+//! `context.register_command` attaches exactly one node to a whole tree: the
+//! `/worldedit` root is registered with [`nodes::USE`], while each `//` shorthand root
+//! is registered with its own category node ([`nodes::EDIT`], [`nodes::SHAPE`] and so
+//! on). Each subcommand checks that category node again inside its handler. Per-node
+//! permission is not an option: `command-node.require-with-handler-id`
 //! is a stub on this host that returns `Err("require_with_handler_id not implemented")`
 //! and traps the command.
 //!
