@@ -261,6 +261,14 @@ impl<'a> EditJob<'a> {
     pub fn into_changes(self) -> ChangeSet {
         self.changes
     }
+
+    /// Takes the recorded changes out of the job, for a caller that is done with it.
+    ///
+    /// The job is stepped by `&mut` and only the last step knows it is over, so the
+    /// owned set has to be moved out rather than cloned while the job is still alive.
+    pub fn take_changes(&mut self) -> ChangeSet {
+        std::mem::take(&mut self.changes)
+    }
 }
 
 impl StopReason {
@@ -395,6 +403,11 @@ impl<'a> PasteJob<'a> {
     #[must_use]
     pub fn into_changes(self) -> ChangeSet {
         self.changes
+    }
+
+    /// Takes the recorded changes out of the job, for a caller that is done with it.
+    pub fn take_changes(&mut self) -> ChangeSet {
+        std::mem::take(&mut self.changes)
     }
 }
 
@@ -588,6 +601,11 @@ impl<'a> BiomeJob<'a> {
     #[must_use]
     pub fn changes(&self) -> ChangeSet {
         self.changes.clone()
+    }
+
+    /// Takes the recorded changes out of the job, for a caller that is done with it.
+    pub fn take_changes(&mut self) -> ChangeSet {
+        std::mem::take(&mut self.changes)
     }
 }
 

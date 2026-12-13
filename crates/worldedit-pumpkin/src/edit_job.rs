@@ -54,7 +54,7 @@ pub async fn tick<'a>(
     if !reason.finished() {
         return None;
     }
-    let changes = job.changes();
+    let changes = job.take_changes();
     Some(Progress {
         outcome: match reason {
             StopReason::TooManyBlocks => Outcome::TooManyBlocks {
