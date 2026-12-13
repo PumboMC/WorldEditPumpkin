@@ -1519,11 +1519,8 @@ impl Sub for Size {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        // `//size -c` reports the clipboard instead of the selection. FAWE's switch is
-
-        // spelled `-c`; a `bool` argument here parses `true`/`false`, so the spelling is
-
-        // longhand and documented as such.
+        // `//size true` reports the clipboard instead of the selection, standing in for
+        // FAWE's `-c` switch, which a `bool` argument cannot spell.
 
         //
         // Which branch runs is decided by the switch alone. It used to be decided by
@@ -3897,9 +3894,8 @@ fn shift_node<T: Attach>(top: T) -> T {
 fn size_node<T: Attach>(top: T) -> T {
     // `//size` alone reports the selection; `//size -c <name>` reports the clipboard.
 
-    // The `-c` is a switch, which Brigadier cannot express as the single-character `-c`
-
-    // players know, so it is spelled `--clipboard` here and documented as such.
+    // FAWE's `-c` switch cannot be expressed in Brigadier, so the clipboard is asked for
+    // with a boolean argument: `//size true`.
 
     top.execute(sub::<Size>())
         .then(CommandNode::argument("clipboard", boolean()).execute(sub::<Size>()))
