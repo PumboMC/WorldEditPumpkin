@@ -3784,12 +3784,22 @@ impl<const AT_POSITION: bool> Sub for SetBiome<AT_POSITION> {
         };
         let extent = here(sender)?;
         let player = sender.get_name();
+        let mask = mask_for(&player, None);
+        // With no mask every block in a cell is accepted, so one position per cell
+        // says the same thing for a 64th of the world reads. The job reports the
+        // region's volume as the block count, which is what the caption means.
+        let cell_walk = mask.is_none().then(|| region.dimensions().volume());
+        let positions: Box<dyn Iterator<Item = BlockPos> + Send + 'static> = match cell_walk {
+            Some(_) => Box::new(biome::cells(region)),
+            None => jobs::walk(region),
+        };
         jobs::enqueue_biome(
             &player,
             extent,
-            jobs::walk(region),
+            positions,
             biome,
-            mask_for(&player, None),
+            mask,
+            cell_walk,
             caption::SETBIOME_CHANGED,
         );
         Ok(String::new())

@@ -362,12 +362,17 @@ pub fn enqueue_paste_with_biomes(
 ///
 /// FAWE's `setBiome` runs under the edit session's mask, so the global mask applies.
 /// There is no block limit: a biome is not a block change.
+///
+/// `cell_walk` is the block count the positions cover when they are already one per
+/// cell (`biome::cells`); the job then skips its own de-duplication and reports that
+/// count rather than the cells it walked.
 pub fn enqueue_biome(
     player: &str,
     extent: PumpkinExtent,
     positions: Box<dyn Iterator<Item = BlockPos> + Send + 'static>,
     biome: BiomeId,
     mask: Option<Mask>,
+    cell_walk: Option<usize>,
     caption: Caption,
 ) {
     let extent = extent.with_actor(player);
@@ -375,6 +380,9 @@ pub fn enqueue_biome(
     let mut job = BiomeJob::new(positions, biome);
     if let Some(mask) = mask {
         job = job.with_mask(mask);
+    }
+    if let Some(blocks) = cell_walk {
+        job = job.without_cell_repeats().reporting_blocks(blocks);
     }
     push(Pending {
         player: player.to_string(),
