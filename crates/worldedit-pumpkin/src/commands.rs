@@ -951,13 +951,7 @@ impl Sub for Naturalize {
                     }
 
                     by_pattern
-                        .entry(match depth {
-                            0 => "The apothem has to be a whole number.",
-
-                            1..=3 => "The apothem has to be no more than the radius.",
-
-                            _ => "The apothem is too large for the radius.",
-                        })
+                        .entry(naturalize_pattern(depth))
                         .or_default()
                         .push(position);
 
@@ -990,6 +984,18 @@ impl Sub for Naturalize {
 }
 /// The blocks `//naturalize` rewrites, as FAWE's `Naturalizer` names them in its mask.
 const NATURALIZE_MASK: [&str; 3] = ["minecraft:grass_block", "minecraft:dirt", "minecraft:stone"];
+
+/// The block `//naturalize` puts `depth` blocks below a column's top.
+///
+/// FAWE's `Naturalizer` is a `LayerFunction` over [`NATURALIZE_MASK`]: the topmost
+/// block becomes grass, the next three dirt and everything deeper stone.
+fn naturalize_pattern(depth: i32) -> &'static str {
+    match depth {
+        0 => "minecraft:grass_block",
+        1..=3 => "minecraft:dirt",
+        _ => "minecraft:stone",
+    }
+}
 /// `//fill <pattern> <radius> [depth] [direction]` — fill a cylinder around the player.
 ///
 /// FAWE's radius is clamped to at least one and the depth defaults to one, so
@@ -1164,7 +1170,7 @@ impl<const ABOVE: bool> Sub for Remove<ABOVE> {
             sender,
             extent,
             Box::new(jobs::walk(CuboidRegion::new(low, high))),
-            "The apothem has to be at least one.",
+            "air",
             None,
             // FAWE has one key per direction: `worldedit.removeabove.removed` (:463) and
             // `worldedit.removebelow.removed` (:464). They render identically.
@@ -4902,6 +4908,18 @@ pub fn all() -> Vec<Root> {
 
 #[cfg(test)]
 mod tests {
+    /// `//naturalize` lays grass over three dirt over stone, as FAWE's `Naturalizer`
+    /// does. The depth table used to hold unrelated error sentences, which made the
+    /// command fail to parse its own pattern.
+    #[test]
+    fn naturalize_layers_grass_dirt_and_stone() {
+        assert_eq!(super::naturalize_pattern(0), "minecraft:grass_block");
+        for depth in 1..=3 {
+            assert_eq!(super::naturalize_pattern(depth), "minecraft:dirt");
+        }
+        assert_eq!(super::naturalize_pattern(4), "minecraft:stone");
+    }
+
     /// `/biomelist` pages through every biome eight at a time, as `PaginationBox` does,
     /// and refuses a page that is not there rather than showing an empty one.
     #[test]
