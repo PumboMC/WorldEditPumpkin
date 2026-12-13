@@ -3713,7 +3713,7 @@ impl<const MODE: char> Sub for BiomeInfo<MODE> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
-        let (positions, caption): (Vec<BlockPos>, &str) = match MODE {
+        let (positions, caption): (Box<dyn Iterator<Item = BlockPos>>, &str) = match MODE {
             't' => {
                 let player = sender
                     .as_player()
@@ -3722,7 +3722,7 @@ impl<const MODE: char> Sub for BiomeInfo<MODE> {
                     .ray_trace_block(BIOME_TRACE_REACH, false)
                     .ok_or_else(|| "No block in sight!".to_string())?;
                 (
-                    vec![crate::world::from_wit(target.pos)],
+                    Box::new(std::iter::once(crate::world::from_wit(target.pos))),
                     "Biomes at line of sight point: {0}",
                 )
             }
@@ -3730,18 +3730,25 @@ impl<const MODE: char> Sub for BiomeInfo<MODE> {
                 let [x, y, z] = Sender::of(sender).position.ok_or_else(|| {
                     "Command sender must be present in the world to use the -p flag.".to_string()
                 })?;
-                (vec![BlockPos::new(x, y, z)], "Biomes at your position: {0}")
+                (
+                    Box::new(std::iter::once(BlockPos::new(x, y, z))),
+                    "Biomes at your position: {0}",
+                )
             }
             _ => (
-                biome::cells(selection(sender)?).collect(),
+                Box::new(biome::cells(selection(sender)?)),
                 "Biomes in your selection: {0}",
             ),
         };
         let extent = here(sender)?;
-        let names: std::collections::BTreeSet<&str> = positions
-            .into_iter()
-            .filter_map(|position| extent.get_biome(position).and_then(biomes::name_of))
-            .collect();
+        // Folded as the walk runs, not collected first: a selection can be
+        // millions of cells and there are only a handful of biomes to name.
+        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for position in positions {
+            if let Some(name) = extent.get_biome(position).and_then(biomes::name_of) {
+                names.insert(name);
+            }
+        }
         Ok(caption.replacen("{0}", &names.into_iter().collect::<Vec<_>>().join(", "), 1))
     }
 }
