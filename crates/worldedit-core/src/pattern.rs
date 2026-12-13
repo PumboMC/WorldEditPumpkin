@@ -42,23 +42,37 @@ pub enum Pattern {
     /// The choice is keyed on the position rather than drawn from a running
     /// generator, so re-running an edit over the same blocks gives the same
     /// scatter. That is `RandomCollection.next(x, y, z)`.
-    Random(Vec<(Pattern, f64)>),
+    ///
+    /// `total` is the sum of the weights, kept so `next` does not re-sum every
+    /// entry for every block.
+    Random {
+        /// The arms and their relative weights.
+        entries: Vec<(Pattern, f64)>,
+        /// The sum of the weights.
+        total: f64,
+    },
 }
 
 impl Pattern {
+    /// A weighted choice whose total is summed once, here.
+    #[must_use]
+    fn random(entries: Vec<(Pattern, f64)>) -> Self {
+        let total = entries.iter().map(|(_, chance)| *chance).sum();
+        Self::Random { entries, total }
+    }
+
     /// The block this pattern places at `position`.
     #[must_use]
     pub fn next(&self, position: BlockPos) -> BlockValue {
         match self {
             Self::Single(block) => block.clone(),
-            Self::Random(entries) => {
-                let total: f64 = entries.iter().map(|(_, chance)| *chance).sum();
-                if total <= 0.0 {
+            Self::Random { entries, total } => {
+                if *total <= 0.0 {
                     // Every entry had zero chance. `parse` refuses to build this,
                     // so reaching here means the engine was handed one by hand.
                     return BlockValue::new(0);
                 }
-                let mut roll = position_roll(position) * total;
+                let mut roll = position_roll(position) * *total;
                 for (pattern, chance) in entries {
                     roll -= *chance;
                     if roll <= 0.0 {
@@ -220,7 +234,7 @@ pub fn parse(input: &str, resolver: &dyn BlockResolver) -> Result<Pattern, Patte
             .pop()
             .map(|(pattern, _)| pattern)
             .expect("one entry is in merged"),
-        _ => Pattern::Random(merged),
+        _ => Pattern::random(merged),
     })
 }
 
@@ -330,7 +344,7 @@ fn tag_pattern(tag: &str, resolver: &dyn BlockResolver) -> Result<Pattern, Patte
     match entries.len() {
         0 => Err(PatternError::UnknownTag(tag)),
         1 => Ok(entries.remove(0).0),
-        _ => Ok(Pattern::Random(entries)),
+        _ => Ok(Pattern::random(entries)),
     }
 }
 
@@ -541,7 +555,7 @@ mod tests {
 
     fn entries(input: &str) -> Vec<(Pattern, f64)> {
         match ok(input) {
-            Pattern::Random(entries) => entries,
+            Pattern::Random { entries, .. } => entries,
             single => panic!("{input:?} did not become a list, got {single:?}"),
         }
     }
@@ -586,6 +600,16 @@ mod tests {
             list.iter().map(|(_, chance)| *chance).collect::<Vec<_>>(),
             vec![50.0, 25.0, 25.0]
         );
+    }
+
+    /// The total is summed once when the pattern is built, so it has to cover
+    /// every arm - a wrong total shifts the distribution.
+    #[test]
+    fn a_random_pattern_keeps_the_sum_of_its_weights() {
+        match ok("2%stone,1%dirt") {
+            Pattern::Random { total, .. } => assert_eq!(total, 3.0),
+            single => panic!("expected a list, got {single:?}"),
+        }
     }
 
     /// A single weighted entry has nothing to be random against, so it comes back
