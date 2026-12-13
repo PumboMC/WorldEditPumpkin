@@ -1530,11 +1530,13 @@ impl Sub for Size {
 
         // whether the player had a session at all, so a player who had never run a
 
-        // WorldEdit command was told `//size` takes `--clipboard` or nothing.
+        // WorldEdit command was told `//size` takes a clipboard flag or nothing.
 
         let player = sender.get_name();
 
-        if flag(args, "--clipboard") {
+        // Read by the name the tree declares (`size_node`): a flag looked up under a
+        // name no argument uses is always false, which made this branch unreachable.
+        if flag(args, "clipboard") {
             return state::sessions().get(&player).map_or_else(
                 || Err(empty_clipboard()),
                 |session| {
