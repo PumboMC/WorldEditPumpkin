@@ -240,11 +240,13 @@ impl Clipboard {
         transform: &Transform,
         shift: BlockPos,
     ) -> Vec<(BlockPos, BlockValue)> {
+        let mut states: std::collections::HashMap<u16, Option<u16>> =
+            std::collections::HashMap::new();
         crate::region::RegionWalker::new(self.region.boxed())
             .map(|source| (transform.paste_position(source, self.origin), source))
             .filter_map(|(rotated, source)| {
                 self.block_at(source).map(|block| {
-                    let turned = transform.transform_block(block, blocks);
+                    let turned = transform.transform_block_cached(block, blocks, &mut states);
                     (rotated.offset(shift.x, shift.y, shift.z), turned)
                 })
             })
@@ -652,6 +654,10 @@ mod tests {
             if name == "minecraft:chest" {
                 return Some(FACINGS.len() as u16);
             }
+            // And a sign, whose `Rot` is the one block-entity value a turn rewrites.
+            if name == "minecraft:oak_sign" {
+                return Some(FACINGS.len() as u16 + 1);
+            }
             if name != "minecraft:oak_stairs" {
                 return None;
             }
@@ -667,6 +673,15 @@ mod tests {
                 return Some(crate::block::BlockStateInfo {
                     name: "minecraft:chest".to_string(),
                     properties: Vec::new(),
+                });
+            }
+            if state as usize == FACINGS.len() + 1 {
+                return Some(crate::block::BlockStateInfo {
+                    name: "minecraft:oak_sign".to_string(),
+                    properties: vec![
+                        ("rotation".to_string(), "0".to_string()),
+                        ("waterlogged".to_string(), "false".to_string()),
+                    ],
                 });
             }
             FACINGS
@@ -745,6 +760,60 @@ mod tests {
                 Some(nbt.clone()),
                 "{transform:?} dropped the chest's block entity"
             );
+        }
+    }
+
+    /// The cached turn has to agree with the uncached one for every block,
+    /// including a rotated or flipped state and block entities of both kinds (a chest
+    /// that is carried over and a sign whose `Rot` is rewritten).
+    #[test]
+    fn the_cached_turn_matches_the_uncached_one() {
+        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(1, 0, 0));
+        let chest = FACINGS.len() as u16;
+        let sign = chest + 1;
+        let chest_nbt = crate::nbt::write(&crate::nbt::Compound::from([(
+            "Lock".to_string(),
+            crate::nbt::Value::String("secret".to_string()),
+        )]))
+        .into_boxed_slice();
+        let sign_nbt = crate::nbt::write(&crate::nbt::Compound::from([(
+            "Rot".to_string(),
+            crate::nbt::Value::Byte(0),
+        )]))
+        .into_boxed_slice();
+        let mut source = Grid::from_states(region, vec![chest, sign]);
+        source.set_block(
+            BlockPos::new(0, 0, 0),
+            &BlockValue::with_entity(chest, chest_nbt),
+        );
+        source.set_block(
+            BlockPos::new(1, 0, 0),
+            &BlockValue::with_entity(sign, sign_nbt),
+        );
+        let clipboard = Clipboard::capture(&source, region, BlockPos::new(0, 0, 0));
+
+        for transform in [
+            Transform::RotateY(-90.0),
+            Transform::Flip(BlockAxis::X),
+            Transform::RotateY(-90.0).then(Transform::Flip(BlockAxis::Z)),
+        ] {
+            for shift in [BlockPos::new(0, 0, 0), BlockPos::new(3, 5, -2)] {
+                let cached = clipboard.paste_steps_with(&Stairs, &transform, shift);
+                let uncached: Vec<(BlockPos, BlockValue)> =
+                    crate::region::RegionWalker::new(clipboard.region().boxed())
+                        .filter_map(|source| {
+                            clipboard.block_at(source).map(|block| {
+                                (
+                                    transform
+                                        .paste_position(source, clipboard.origin())
+                                        .offset(shift.x, shift.y, shift.z),
+                                    transform.transform_block(block, &Stairs),
+                                )
+                            })
+                        })
+                        .collect();
+                assert_eq!(cached, uncached, "{transform:?} shifted by {shift:?}");
+            }
         }
     }
 
