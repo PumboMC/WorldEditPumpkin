@@ -24,6 +24,8 @@
 
 #![warn(missing_docs)]
 
+/// Biomes, and the cells the server stores them in.
+pub mod biome;
 /// Block values and the registry hook that names them.
 pub mod block;
 /// The clipboard and its paste transform holder.

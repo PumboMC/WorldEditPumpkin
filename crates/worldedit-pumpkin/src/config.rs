@@ -19,12 +19,6 @@ pub struct Config {
     /// guest cannot reach Pumpkin's worker threads, so the same idea is expressed
     /// as a per-tick budget driven by the plugin scheduler.
     pub blocks_per_tick: usize,
-    /// The world's height in blocks.
-    ///
-    /// The plugin WIT exposes `get-min-y` but not `get-max-y`, so this cannot be
-    /// read from the host. It defaults to the overworld's 384 and has to be raised
-    /// for a datapack that changes the height.
-    pub world_height: i32,
 }
 
 impl Default for Config {
@@ -33,7 +27,6 @@ impl Default for Config {
             history_size: 15,
             block_limit: Some(0),
             blocks_per_tick: 10_000,
-            world_height: 384,
         }
     }
 }
@@ -87,13 +80,9 @@ impl Config {
                         number + 1
                     )),
                 },
-                "world-height" => match value.parse() {
-                    Ok(height) if height > 0 => config.world_height = height,
-                    _ => problems.push(format!(
-                        "line {}: '{value}' is not a positive height",
-                        number + 1
-                    )),
-                },
+                // Written by earlier versions. The height now comes from the server, so
+                // an existing file keeps loading without a warning.
+                "world-height" => {}
                 other => problems.push(format!("line {}: unknown setting '{other}'", number + 1)),
             }
         }
@@ -126,11 +115,6 @@ block-limit: 0
 # How many blocks one command may change per server tick. Lower this if edits
 # make the server stutter; raise it to finish a large selection sooner.
 blocks-per-tick: 10000
-
-# The world's height in blocks. The server reports its floor but not its ceiling,
-# so this has to match the dimension: the overworld is 384. Raise it for a
-# datapack that changes the height.
-world-height: 384
 "
     }
 }
@@ -213,6 +197,20 @@ mod tests {
         let (config, problems) = Config::load(folder.to_str().expect("a utf-8 path"));
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(config.history_size, 3);
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// A config written by an earlier version still carries `world-height`, and it
+    /// must load without a problem now that the height comes from the server.
+    #[test]
+    fn an_old_world_height_setting_is_accepted() {
+        let folder = std::env::temp_dir().join("worldedit-config-world-height");
+        std::fs::create_dir_all(&folder).expect("a temp folder");
+        std::fs::write(folder.join("config.yml"), "world-height: 384\n").expect("a config");
+
+        let (config, problems) = Config::load(folder.to_str().expect("a utf-8 path"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(config, Config::default());
         std::fs::remove_dir_all(&folder).ok();
     }
 

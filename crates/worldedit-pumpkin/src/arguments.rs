@@ -267,6 +267,16 @@ pub fn quotable() -> &'static ArgumentType {
     TYPE.get_or_init(|| ArgumentType::String(StringType::Quotable))
 }
 
+/// The `greedy` argument type, for a pattern or mask that ends the command.
+///
+/// The only string type that takes `:`, `#` and `[` unquoted: the host reads a
+/// `single-word` or unquoted `quotable` as `[0-9A-Za-z_.+-]` only.
+#[must_use]
+pub fn greedy() -> &'static ArgumentType {
+    static TYPE: std::sync::OnceLock<ArgumentType> = std::sync::OnceLock::new();
+    TYPE.get_or_init(|| ArgumentType::String(StringType::Greedy))
+}
+
 /// The `block-pos` argument type.
 #[must_use]
 pub fn block_pos() -> &'static ArgumentType {

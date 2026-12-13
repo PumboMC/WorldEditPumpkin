@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::{block::BlockValue, math::BlockPos};
+use crate::{biome::BiomeId, block::BlockValue, math::BlockPos};
 
 /// One block an edit replaced, and what it was before.
 ///
@@ -19,10 +19,24 @@ pub struct Change {
     pub replacement: Option<BlockValue>,
 }
 
+/// One biome cell an edit changed, and what it was before.
+///
+/// The position is any block in the cell, since a cell has one biome throughout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BiomeChange {
+    /// A block inside the cell.
+    pub position: BlockPos,
+    /// The biome before the edit.
+    pub original: BiomeId,
+    /// The biome the edit wrote.
+    pub replacement: BiomeId,
+}
+
 /// Everything one command changed, in the order it changed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeSet {
     changes: Vec<Change>,
+    biomes: Vec<BiomeChange>,
     world: Option<(String, String)>,
 }
 
@@ -90,10 +104,39 @@ impl ChangeSet {
         true
     }
 
+    /// Append an existing biome change.
+    pub fn push_biome_change(&mut self, change: BiomeChange) {
+        self.biomes.push(change);
+    }
+
+    /// Records a biome change, and returns whether it was worth recording.
+    pub fn push_biome(
+        &mut self,
+        position: BlockPos,
+        original: BiomeId,
+        replacement: BiomeId,
+    ) -> bool {
+        if original == replacement {
+            return false;
+        }
+        self.biomes.push(BiomeChange {
+            position,
+            original,
+            replacement,
+        });
+        true
+    }
+
     /// The recorded changes, oldest first.
     #[must_use]
     pub fn changes(&self) -> &[Change] {
         &self.changes
+    }
+
+    /// The recorded biome changes, oldest first.
+    #[must_use]
+    pub fn biome_changes(&self) -> &[BiomeChange] {
+        &self.biomes
     }
 
     /// How many blocks the edit changed.
@@ -102,10 +145,16 @@ impl ChangeSet {
         self.changes.len()
     }
 
-    /// Whether the edit changed nothing.
+    /// How many biome cells the edit changed.
+    #[must_use]
+    pub fn biomes_affected(&self) -> usize {
+        self.biomes.len()
+    }
+
+    /// Whether the edit changed nothing, neither a block nor a biome.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty()
+        self.changes.is_empty() && self.biomes.is_empty()
     }
 }
 
@@ -375,6 +424,24 @@ mod tests {
         let mut different = ChangeSet::new();
         assert!(different.push(pos, sign(&[1, 2]), sign(&[3, 4])));
         assert_eq!(different.affected(), 1);
+    }
+
+    /// `//setbiome` changes no blocks, and it still has to be undoable.
+    #[test]
+    fn a_biome_only_edit_is_remembered() {
+        let mut change_set = ChangeSet::new();
+        assert!(!change_set.push_biome(BlockPos::new(0, 0, 0), 3, 3));
+        assert!(change_set.is_empty());
+        assert!(change_set.push_biome(BlockPos::new(0, 0, 0), 3, 7));
+        assert!(!change_set.is_empty());
+        assert_eq!(
+            (change_set.affected(), change_set.biomes_affected()),
+            (0, 1)
+        );
+
+        let mut history = History::new(15);
+        history.remember(change_set);
+        assert_eq!(history.undo_depth(), 1);
     }
 
     #[test]
