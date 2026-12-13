@@ -228,7 +228,10 @@ impl<'a> EditJob<'a> {
             {
                 return StopReason::TooManyBlocks;
             }
-            if !extent.try_set_block(position, &replacement).await {
+            if !extent
+                .try_set_block_known(position, &replacement, original.state)
+                .await
+            {
                 continue;
             }
             self.changes.push(position, original, replacement.clone());
@@ -1122,6 +1125,63 @@ mod tests {
             assert_eq!(by_blocks_world.cells, by_cells_world.cells);
             assert_eq!(by_blocks.visited(), by_cells.visited());
             assert_eq!(by_blocks.visited(), region.dimensions().volume());
+        });
+    }
+
+    /// An edit hands the extent the state it just read, so the extent does not have
+    /// to cross the host boundary for it a second time.
+    #[test]
+    fn an_edit_passes_the_state_it_read_to_the_write() {
+        complete_edit(async {
+            struct Hinted {
+                hints: Vec<u16>,
+                fallbacks: usize,
+            }
+            impl Extent for Hinted {
+                fn get_block(&self, _position: BlockPos) -> BlockValue {
+                    BlockValue::new(7)
+                }
+                fn min_y(&self) -> i32 {
+                    0
+                }
+                fn max_y(&self) -> i32 {
+                    15
+                }
+                fn air_state(&self) -> u16 {
+                    AIR
+                }
+            }
+            impl WritableExtent for Hinted {
+                async fn try_set_block(
+                    &mut self,
+                    _position: BlockPos,
+                    _block: &BlockValue,
+                ) -> bool {
+                    self.fallbacks += 1;
+                    true
+                }
+                async fn try_set_block_known(
+                    &mut self,
+                    _position: BlockPos,
+                    _block: &BlockValue,
+                    original: u16,
+                ) -> bool {
+                    self.hints.push(original);
+                    true
+                }
+            }
+
+            let mut world = Hinted {
+                hints: Vec::new(),
+                fallbacks: 0,
+            };
+            let mut job = EditJob::new(
+                Box::new([BlockPos::new(0, 0, 0), BlockPos::new(1, 0, 0)].into_iter()),
+                pattern("stone"),
+            );
+            job.step(&mut world, &TestBlocks, usize::MAX).await;
+            assert_eq!(world.hints, vec![7, 7]);
+            assert_eq!(world.fallbacks, 0, "the write re-read the world");
         });
     }
 
