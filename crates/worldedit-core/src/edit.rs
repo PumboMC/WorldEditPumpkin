@@ -228,7 +228,10 @@ impl<'a> EditJob<'a> {
             {
                 return StopReason::TooManyBlocks;
             }
-            if !extent.try_set_block(position, &replacement).await {
+            if !extent
+                .try_set_block_known(position, &replacement, original.state)
+                .await
+            {
                 continue;
             }
             self.changes.push(position, original, replacement.clone());
@@ -260,6 +263,14 @@ impl<'a> EditJob<'a> {
     #[must_use]
     pub fn into_changes(self) -> ChangeSet {
         self.changes
+    }
+
+    /// Takes the recorded changes out of the job, for a caller that is done with it.
+    ///
+    /// The job is stepped by `&mut` and only the last step knows it is over, so the
+    /// owned set has to be moved out rather than cloned while the job is still alive.
+    pub fn take_changes(&mut self) -> ChangeSet {
+        std::mem::take(&mut self.changes)
     }
 }
 
@@ -396,6 +407,11 @@ impl<'a> PasteJob<'a> {
     pub fn into_changes(self) -> ChangeSet {
         self.changes
     }
+
+    /// Takes the recorded changes out of the job, for a caller that is done with it.
+    pub fn take_changes(&mut self) -> ChangeSet {
+        std::mem::take(&mut self.changes)
+    }
 }
 
 /// Builds the `(destination, block)` pairs for a paste, without editing anything.
@@ -483,7 +499,10 @@ pub struct BiomeJob<'a> {
     positions: Box<dyn Iterator<Item = BlockPos> + Send + 'a>,
     biome: BiomeId,
     mask: Option<Mask>,
-    seen: CellSet,
+    /// `None` when the position source already yields one position per cell.
+    seen: Option<CellSet>,
+    /// What to report instead of the positions actually visited, for a cell walk.
+    reported: Option<usize>,
     visited: usize,
     changes: ChangeSet,
 }
@@ -496,10 +515,31 @@ impl<'a> BiomeJob<'a> {
             positions,
             biome,
             mask: None,
-            seen: CellSet::default(),
+            seen: Some(CellSet::default()),
+            reported: None,
             visited: 0,
             changes: ChangeSet::new(),
         }
+    }
+
+    /// Skips cell de-duplication, for a position source that already yields one
+    /// position per cell, such as [`crate::biome::cells`].
+    #[must_use]
+    pub fn without_cell_repeats(mut self) -> Self {
+        self.seen = None;
+        self
+    }
+
+    /// Reports `blocks` as the visited count, for a cell walk whose positions are
+    /// cells rather than blocks.
+    ///
+    /// The caption is about blocks, so counting the cells a 4x4x4 walk yields would
+    /// under-report by the cell's size. The caller knows the region's volume and
+    /// that every position in it is covered once.
+    #[must_use]
+    pub fn reporting_blocks(mut self, blocks: usize) -> Self {
+        self.reported = Some(blocks);
+        self
     }
 
     /// Restricts the job to positions `mask` accepts, as FAWE does with the global mask.
@@ -535,7 +575,9 @@ impl<'a> BiomeJob<'a> {
                 }
             }
             self.visited += 1;
-            if !self.seen.insert(position) {
+            if let Some(seen) = &mut self.seen
+                && !seen.insert(position)
+            {
                 continue;
             }
             if self.mask.is_none() {
@@ -555,13 +597,18 @@ impl<'a> BiomeJob<'a> {
     /// `visitor.getAffected()` reports.
     #[must_use]
     pub fn visited(&self) -> usize {
-        self.visited
+        self.reported.unwrap_or(self.visited)
     }
 
     /// A copy of what the job has recorded so far.
     #[must_use]
     pub fn changes(&self) -> ChangeSet {
         self.changes.clone()
+    }
+
+    /// Takes the recorded changes out of the job, for a caller that is done with it.
+    pub fn take_changes(&mut self) -> ChangeSet {
+        std::mem::take(&mut self.changes)
     }
 }
 
@@ -1051,6 +1098,90 @@ mod tests {
                 .await;
             assert_eq!(changes.biomes_affected(), 1);
             assert_eq!(world.get_biome(BlockPos::new(4, 0, 0)), None);
+        });
+    }
+
+    /// Walking one position per cell writes the same biome changes as walking every
+    /// block, and reports the same block count.
+    #[test]
+    fn a_cell_walk_writes_the_same_biomes_as_a_block_walk() {
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(7, 3, 3));
+            let mut by_blocks_world = BiomeWorld::default();
+            let mut by_blocks = BiomeJob::new(selection(region), 5);
+            by_blocks
+                .step(&mut by_blocks_world, &TestBlocks, usize::MAX)
+                .await;
+
+            let mut by_cells_world = BiomeWorld::default();
+            let mut by_cells = BiomeJob::new(Box::new(crate::biome::cells(region)), 5)
+                .without_cell_repeats()
+                .reporting_blocks(region.dimensions().volume());
+            by_cells
+                .step(&mut by_cells_world, &TestBlocks, usize::MAX)
+                .await;
+
+            assert_eq!(by_blocks.changes(), by_cells.changes());
+            assert_eq!(by_blocks_world.cells, by_cells_world.cells);
+            assert_eq!(by_blocks.visited(), by_cells.visited());
+            assert_eq!(by_blocks.visited(), region.dimensions().volume());
+        });
+    }
+
+    /// An edit hands the extent the state it just read, so the extent does not have
+    /// to cross the host boundary for it a second time.
+    #[test]
+    fn an_edit_passes_the_state_it_read_to_the_write() {
+        complete_edit(async {
+            struct Hinted {
+                hints: Vec<u16>,
+                fallbacks: usize,
+            }
+            impl Extent for Hinted {
+                fn get_block(&self, _position: BlockPos) -> BlockValue {
+                    BlockValue::new(7)
+                }
+                fn min_y(&self) -> i32 {
+                    0
+                }
+                fn max_y(&self) -> i32 {
+                    15
+                }
+                fn air_state(&self) -> u16 {
+                    AIR
+                }
+            }
+            impl WritableExtent for Hinted {
+                async fn try_set_block(
+                    &mut self,
+                    _position: BlockPos,
+                    _block: &BlockValue,
+                ) -> bool {
+                    self.fallbacks += 1;
+                    true
+                }
+                async fn try_set_block_known(
+                    &mut self,
+                    _position: BlockPos,
+                    _block: &BlockValue,
+                    original: u16,
+                ) -> bool {
+                    self.hints.push(original);
+                    true
+                }
+            }
+
+            let mut world = Hinted {
+                hints: Vec::new(),
+                fallbacks: 0,
+            };
+            let mut job = EditJob::new(
+                Box::new([BlockPos::new(0, 0, 0), BlockPos::new(1, 0, 0)].into_iter()),
+                pattern("stone"),
+            );
+            job.step(&mut world, &TestBlocks, usize::MAX).await;
+            assert_eq!(world.hints, vec![7, 7]);
+            assert_eq!(world.fallbacks, 0, "the write re-read the world");
         });
     }
 

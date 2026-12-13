@@ -36,6 +36,21 @@ pub trait WritableExtent: Extent {
     /// Writes a block and returns whether the edit was applied.
     async fn try_set_block(&mut self, pos: BlockPos, block: &BlockValue) -> bool;
 
+    /// [`Self::try_set_block`], told the state that was just read at `pos`.
+    ///
+    /// The hint is only valid when nothing could have changed the world between
+    /// the read and the write, which is the case inside one edit step. An extent
+    /// that cannot use it reads the world itself, so the default is the plain
+    /// write.
+    async fn try_set_block_known(
+        &mut self,
+        pos: BlockPos,
+        block: &BlockValue,
+        _original: u16,
+    ) -> bool {
+        self.try_set_block(pos, block).await
+    }
+
     /// Sets the biome of the cell holding `pos`, and returns whether it was applied.
     async fn try_set_biome(&mut self, _pos: BlockPos, _biome: BiomeId) -> bool {
         false

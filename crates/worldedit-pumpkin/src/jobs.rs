@@ -152,12 +152,12 @@ impl Pending {
                 let reason = job.step(extent, budget).await;
                 reason
                     .finished()
-                    .then(|| (job.changes(), reason == StopReason::TooManyBlocks))
+                    .then(|| (job.take_changes(), reason == StopReason::TooManyBlocks))
             }
             Work::Biome(job) => {
                 let resolver: &dyn BlockResolver = registry;
                 let reason = job.step(extent, resolver, budget).await;
-                reason.finished().then(|| (job.changes(), false))
+                reason.finished().then(|| (job.take_changes(), false))
             }
         }
     }
@@ -167,7 +167,8 @@ impl Pending {
     /// The one line this edit produces. It is here rather than at queue time because
     /// the caption is templated on the block count, and the block count is what the
     /// edit is only now in a position to report.
-    fn finish(self, server: &Server, changes: &ChangeSet, limited: bool) {
+    fn finish(self, server: &Server, mut changes: ChangeSet, limited: bool) {
+        let affected = changes.affected();
         if limited {
             send(
                 server,
@@ -175,7 +176,7 @@ impl Pending {
                 &format!(
                     "Block change limit {} reached; the edit is incomplete ({} blocks changed).",
                     self.limit.unwrap_or(0),
-                    changes.affected()
+                    affected
                 ),
             );
         }
@@ -213,16 +214,17 @@ impl Pending {
         }
 
         let (level, dimension) = self.extent.identity();
-        let mut changes = changes.clone();
         changes.set_world(level.to_owned(), dimension.to_owned());
         if let Some(session) = state::sessions().get_mut(&self.player)
             && session.id() == self.session_id
         {
             session.set_edit_world(level.to_owned());
-            session.history_mut().remember(changes.clone());
+            // Moved rather than cloned: the set is the player's undo entry now, and
+            // nothing below needs it again.
+            session.history_mut().remember(changes);
         }
 
-        let count = visited.unwrap_or_else(|| changes.affected());
+        let count = visited.unwrap_or(affected);
         if !limited && let Some(caption) = self.caption.render(count) {
             send(server, &self.player, &caption);
         }
@@ -362,12 +364,17 @@ pub fn enqueue_paste_with_biomes(
 ///
 /// FAWE's `setBiome` runs under the edit session's mask, so the global mask applies.
 /// There is no block limit: a biome is not a block change.
+///
+/// `cell_walk` is the block count the positions cover when they are already one per
+/// cell (`biome::cells`); the job then skips its own de-duplication and reports that
+/// count rather than the cells it walked.
 pub fn enqueue_biome(
     player: &str,
     extent: PumpkinExtent,
     positions: Box<dyn Iterator<Item = BlockPos> + Send + 'static>,
     biome: BiomeId,
     mask: Option<Mask>,
+    cell_walk: Option<usize>,
     caption: Caption,
 ) {
     let extent = extent.with_actor(player);
@@ -375,6 +382,9 @@ pub fn enqueue_biome(
     let mut job = BiomeJob::new(positions, biome);
     if let Some(mask) = mask {
         job = job.with_mask(mask);
+    }
+    if let Some(blocks) = cell_walk {
+        job = job.without_cell_repeats().reporting_blocks(blocks);
     }
     push(Pending {
         player: player.to_string(),
@@ -607,7 +617,7 @@ pub async fn tick(server: Server) {
             } else if let Some((changes, limited)) = edit.advance(settings.blocks_per_tick).await {
                 // Finish consumes the job below.
                 if let Queued::Edit(edit) = pending {
-                    edit.finish(&server, &changes, limited);
+                    edit.finish(&server, changes, limited);
                 }
                 return;
             } else {
