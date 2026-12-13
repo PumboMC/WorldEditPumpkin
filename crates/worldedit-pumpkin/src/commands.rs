@@ -4032,11 +4032,11 @@ fn copy_node<T: Attach>(top: T) -> T {
 /// `//cut [-b] [pattern]`
 fn cut_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Cut<false>>())
-        .then(block_arg("pattern", quotable()).execute(sub::<Cut<false>>()))
+        .then(block_arg("pattern", greedy()).execute(sub::<Cut<false>>()))
         .then(
             CommandNode::literal("-b")
                 .execute(sub::<Cut<true>>())
-                .then(block_arg("pattern", quotable()).execute(sub::<Cut<true>>())),
+                .then(block_arg("pattern", greedy()).execute(sub::<Cut<true>>())),
         )
 }
 
