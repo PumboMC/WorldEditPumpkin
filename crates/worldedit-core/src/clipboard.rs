@@ -647,6 +647,11 @@ mod tests {
 
     impl crate::block::BlockResolver for Stairs {
         fn resolve(&self, name: &str, properties: &[(String, String)]) -> Option<u16> {
+            // One non-sign block, so a test can show that a block entity without a
+            // `Rot` byte is carried through a paste rather than dropped.
+            if name == "minecraft:chest" {
+                return Some(FACINGS.len() as u16);
+            }
             if name != "minecraft:oak_stairs" {
                 return None;
             }
@@ -658,6 +663,12 @@ mod tests {
         }
 
         fn info(&self, state: u16) -> Option<crate::block::BlockStateInfo> {
+            if state as usize == FACINGS.len() {
+                return Some(crate::block::BlockStateInfo {
+                    name: "minecraft:chest".to_string(),
+                    properties: Vec::new(),
+                });
+            }
             FACINGS
                 .get(state as usize)
                 .map(|facing| crate::block::BlockStateInfo {
@@ -705,6 +716,36 @@ mod tests {
             vec![("facing".to_string(), "east".to_string())],
             "//rotate 90 has to turn the copied stair, not only its position"
         );
+    }
+
+    /// A block entity that is not a sign has no `Rot` byte to turn, and must still be
+    /// pasted. A copied chest keeps its NBT through both an identity and a rotated
+    /// paste; the sign rewriter is not allowed to swallow what it cannot turn.
+    #[test]
+    fn a_pasted_chest_keeps_its_block_entity() {
+        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(0, 0, 0));
+        let chest = FACINGS.len() as u16;
+        let nbt = crate::nbt::write(&crate::nbt::Compound::from([(
+            "Lock".to_string(),
+            crate::nbt::Value::String("secret".to_string()),
+        )]))
+        .into_boxed_slice();
+        let mut source = Grid::from_states(region, vec![chest]);
+        source.set_block(
+            BlockPos::new(0, 0, 0),
+            &BlockValue::with_entity(chest, nbt.clone()),
+        );
+        let clipboard = Clipboard::capture(&source, region, BlockPos::new(0, 0, 0));
+
+        for transform in [Transform::Identity, Transform::RotateY(-90.0)] {
+            let steps = clipboard.paste_steps_with(&Stairs, &transform, BlockPos::new(0, 0, 0));
+            assert_eq!(steps.len(), 1);
+            assert_eq!(
+                steps[0].1.entity,
+                Some(nbt.clone()),
+                "{transform:?} dropped the chest's block entity"
+            );
+        }
     }
 
     /// The same paste through the resolver-free path, which is what the callers
