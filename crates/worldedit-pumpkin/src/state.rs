@@ -50,9 +50,11 @@ impl State {
     /// A state with the given settings and no sessions.
     #[must_use]
     pub fn new(config: Config) -> Self {
+        let mut sessions = Sessions::new();
+        sessions.set_history_limits(config.history_size, config.history_block_limit);
         Self {
             config: Mutex::new(config),
-            sessions: Mutex::new(Sessions::new()),
+            sessions: Mutex::new(sessions),
             folder: Mutex::new(String::new()),
             task: AtomicU32::new(NO_TASK.load(Ordering::Relaxed)),
         }
@@ -99,6 +101,10 @@ impl State {
 
     /// Replaces the settings, as a reload would.
     pub fn set_config(&self, config: Config) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_history_limits(config.history_size, config.history_block_limit);
         *self.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
     }
 }

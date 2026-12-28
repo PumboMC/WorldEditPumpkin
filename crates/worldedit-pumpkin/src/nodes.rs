@@ -62,17 +62,20 @@ pub const BIOME_INFO: &str = "WorldEdit:biome.info";
 /// `//setbiome`, WorldEdit's `worldedit.biome.set`.
 pub const BIOME_SET: &str = "WorldEdit:biome.set";
 
+/// `/worldedit reload`, everyone's jobs in `/worldedit queue`, and `//cancel <player>`.
+pub const ADMIN: &str = "WorldEdit:admin";
+
 /// Every node this plugin registers, with the command category it gates.
 ///
 /// The pairs are `(node, description)`. Kept together so a new command cannot be
 /// added to the tree without the node existing, which is the failure that makes a
 /// command silently invisible to everybody.
-pub const ALL: [(&str, &str); 11] = [
+pub const ALL: [(&str, &str); 12] = [
     (USE, "Allows using /worldedit and the // commands."),
     (
         SELECTION,
         "Allows selecting and adjusting a region with //pos1, //pos2, //sel, //size, //count, //chunk, \
-         //outset, //inset, //contract and //shift.",
+         //hpos1, //hpos2, //expand, //outset, //inset, //contract and //shift.",
     ),
     (
         EDIT,
@@ -86,12 +89,19 @@ pub const ALL: [(&str, &str); 11] = [
         CLIPBOARD,
         "Allows //copy, //cut, //paste, //rotate, //flip and //clearclipboard.",
     ),
-    (HISTORY, "Allows //undo, //redo and //clearhistory."),
+    (
+        HISTORY,
+        "Allows //undo, //redo, //clearhistory and //cancel.",
+    ),
     (LIMIT, "Allows //gmask, //limit and //world."),
     (INFO, "Allows //info."),
     (BIOME_LIST, "Allows /biomelist."),
     (BIOME_INFO, "Allows /biomeinfo."),
     (BIOME_SET, "Allows //setbiome."),
+    (
+        ADMIN,
+        "Allows /worldedit reload, and seeing and cancelling other players' queued edits.",
+    ),
 ];
 
 /// Whether `node` is inside this plugin's namespace, and so registerable.

@@ -7,13 +7,8 @@
 //! | `worldedit-core` | The engine. Selection shapes, patterns, masks, generated shapes, the clipboard and undo history. No dependency on Pumpkin, so it is tested on the host target. |
 //! | `worldedit-pumpkin` | This crate. The world adapter, per-player session state, configuration, argument reading, the commands, and the queue that advances an edit a tick at a time. |
 //!
-//! ## What is not verified
-//!
-//! The commands are registered and the engine is tested, but nothing here has been run
-//! against a live server: the world adapter and the queue have been compiled, not
-//! executed. See the README's "What is missing" for the exact list, because a partial
-//! command surface is worse than a documented one — an admin needs to know which of
-//! FAWE's commands are safe to run.
+//! The README's "Differences from FastAsyncWorldEdit" lists what is missing or behaves
+//! differently.
 //!
 //! `missing_docs` is not enabled here, unlike in `worldedit-core`: the
 //! `register_plugin!` macro expands to a function this crate cannot document, and
@@ -47,6 +42,8 @@ pub mod edit_job;
 pub mod jobs;
 /// Permission node names.
 pub mod nodes;
+/// Whose turn it is, and how one tick is shared out.
+pub mod queue;
 /// Per-player selection, clipboard and history.
 pub mod session;
 /// The plugin's shared state.
@@ -81,7 +78,7 @@ impl Plugin for WorldEdit {
             name: PLUGIN.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["Rennex".to_string()],
-            description: "Selection, edit and history commands for Pumpkin, ported from \
+            description: "A world editor built from the ground up for Pumpkin, modeled on \
                           FastAsyncWorldEdit."
                 .to_string(),
             dependencies: Vec::new(),
@@ -491,7 +488,6 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
             return;
         }
 
-        let settings = state::config();
         let Some(target) = event.player.ray_trace_block(BRUSH_REACH, false) else {
             // Looking at nothing is not an error the player needs telling about: they
             // aimed past the world, which is as far as they can tell is the same as aiming
@@ -529,15 +525,19 @@ impl EventHandler<PlayerInteractEvent> for OnBrushClick {
         // The limit is the player's own `//limit` when they have one, and the
         // configuration's otherwise — the same resolution `//set` does, so a brush stroke
         // and a region edit obey one budget.
-        let limit = state::sessions()
-            .with(&name, |session| session.limit())
-            .and_then(|n| usize::try_from(n).ok())
-            .or_else(|| settings.block_limit());
+        let limit = commands::limit_for(&name);
         let mask = state::sessions().with(&name, |session| session.mask().cloned());
         let mut queued = false;
         // The count is read before `writes` is moved into the queue, because the parts of
         // it are consumed one at a time and the report has to know the whole.
         let blocks = writes.total();
+
+        if blocks > 0
+            && let Err(problem) = jobs::check_room(&name, 1)
+        {
+            say(&event.player, &problem);
+            return;
+        }
 
         if let Some(text) = &pattern_text {
             let extent = world::PumpkinExtent::new(event.player.get_world());

@@ -1,6 +1,6 @@
 # WorldEdit for Pumpkin
 
-A WorldEdit-style plugin for Pumpkin, modeled on [FastAsyncWorldEdit](https://github.com/Intellectualsites/FastAsyncWorldEdit).
+A world editor built from the ground up for Pumpkin, with its own editing engine in Rust. Its commands, behavior and messages are modeled on [FastAsyncWorldEdit](https://github.com/Intellectualsites/FastAsyncWorldEdit), so most of what you know from there works the same. See [Differences from FastAsyncWorldEdit](#differences-from-fastasyncworldedit) for what does not.
 
 ## Installation
 
@@ -8,17 +8,51 @@ Built for Pumpkin **0.3.0+26.4-26.70**. Install `worldedit_pumpkin.wasm` in the 
 
 ## Features
 
-- Select regions with `//wand`, `//pos1` and `//pos2`.
+- Select regions with `//wand`, `//pos1`, `//pos2`, `//hpos1`, `//hpos2` and `//chunk`, and resize them with `//expand`, `//contract`, `//outset` and `//inset`.
 - Edit blocks with commands such as `//set`, `//replace`, `//walls`, `//move` and `//stack`.
-- Use shapes, masks, patterns, brushes, clipboard operations, undo and redo.
+- Use shapes, masks, patterns, brushes and clipboard operations.
+- Undo and redo edits with container inventories and both sides of signs intact.
+- Tune how fast edits run, share the queue fairly between players, and stop an edit with `//cancel`.
+- Use any block, block state or block tag the running server has. Names, properties and tags are looked up in its registry.
 - Match or place the blocks of a block tag with `##tag`, such as `//set ##wool`, `//count ##logs` or `//gmask ##logs`.
-
-A pattern or mask that is not the last argument has to be quoted when it contains `:`, `#` or `[`, as in `//replace "##logs" stone` or `//sphere "minecraft:oak_log[axis=y]" 5`.
 - Load Sponge schematic v2 and v3 files and save Sponge v3 files, including biomes.
 - Set and inspect biomes, and copy and paste them with the clipboard.
 - Share selections and check edits against compatible WorldGuard for Pumpkin builds.
 
-Commands use `WorldEdit:` permission nodes and default to operator access. Edits run through a tick-budgeted queue.
+Commands use `WorldEdit:` permission nodes and default to operator access.
+
+A mask with properties matches every state that has them: `oak_stairs[facing=east]` matches all oak stairs facing east. A property or value the block does not have is reported as an error.
+
+A pattern or mask that is not the last argument has to be quoted when it contains `:`, `#` or `[`, as in `//replace "##logs" stone` or `//sphere "minecraft:oak_log[axis=y]" 5`.
+
+## Edit queue
+
+Edits are spread over server ticks. Settings are in `plugins/data/WorldEdit/config.yml`; `/worldedit reload` applies changes, including to edits already running. Settings missing from an older file use the defaults below.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `blocks-per-tick` | `10000` | Blocks the queue works through per tick. |
+| `paste-blocks-per-tick` | `0` | Separate speed for pastes, stacks and moved blocks. `0` uses `blocks-per-tick`. |
+| `history-blocks-per-tick` | `0` | Separate speed for undo and redo. `0` uses `blocks-per-tick`. |
+| `biome-blocks-per-tick` | `0` | Separate speed for `//setbiome`. `0` uses `blocks-per-tick`. |
+| `max-tick-millis` | `0` | Stops for the tick after this many milliseconds. Checked every 512 blocks. `0` is no limit. |
+| `run-every-ticks` | `1` | Works on every Nth tick. |
+| `fair-queue` | `true` | Players take turns within each tick. `false` finishes the oldest edit first. |
+| `max-queued-edits` | `0` | Edits that may wait on the whole server. `0` is no limit. |
+| `max-queued-edits-per-player` | `0` | Edits one player may have waiting. `0` is no limit. |
+| `block-limit` | `0` | Blocks one command may change. `0` is no limit. |
+| `history-size` | `15` | Edits a player can undo. |
+| `history-block-limit` | `0` | Changed blocks one player's undo history may hold. The latest edit is always kept. `0` is no limit. |
+
+`//move` counts as two queued edits. A command with more parts than the limit still runs when nothing else is waiting.
+
+| Command | Permission | Description |
+| --- | --- | --- |
+| `//cancel` | `WorldEdit:history` | Stops your running and waiting edits. Blocks already changed can be undone. |
+| `//cancel <player>` | `WorldEdit:admin` | Stops another player's edits. |
+| `/worldedit queue` | `WorldEdit:use` | Lists your queued edits and their progress, or everyone's with `WorldEdit:admin`. |
+| `/worldedit reload` | `WorldEdit:admin` | Reloads `config.yml`. A file with mistakes is refused and the current settings stay. |
+| `/worldedit version` | `WorldEdit:use` | Shows the plugin version. |
 
 ## Biomes
 
@@ -34,9 +68,18 @@ Minecraft stores one biome per 4x4x4 block cell, so a biome change covers every 
 
 When upgrading from `WorldEditPumpkin`, stop the server and copy `plugins/data/WorldEditPumpkin` to `plugins/data/WorldEdit` to preserve configuration and schematics. Update permission grants and plugin overrides to use `WorldEdit`, and upgrade WorldGuard to a build that supports the renamed plugin.
 
-## Limitations
+## Differences from FastAsyncWorldEdit
 
-The command and brush selection is a subset of FastAsyncWorldEdit. Copy and paste do not include entities, and rotation is limited to the Y axis. FAWE-specific compressed schematics are not supported. Test edits, schematics and protection in a scratch world before relying on them.
+- The commands and brushes are a subset. Selections are cuboids only.
+- Entities such as item frames, armor stands and mobs are not copied, pasted or restored by undo.
+- Clipboards rotate around the Y axis only.
+- FAWE-specific compressed schematics are not supported.
+- Edits run on the server's plugin scheduler with a budget per tick, not on worker threads.
+- Edits do not trigger neighbor updates, so water, sand and redstone react only when something next to them changes.
+- `//expand`, `//outset` and similar commands take their options after the amount, without `-h` style flags.
+- Undo history is kept in memory. It is cleared when the player leaves or the server stops. Leaving during an edit stops it, and the blocks it already changed cannot be undone.
+
+Test edits, schematics and protection in a scratch world before relying on them.
 
 ## Build
 
