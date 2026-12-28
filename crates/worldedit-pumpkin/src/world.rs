@@ -190,15 +190,15 @@ impl BlockResolver for Registry {
     }
 
     fn is_air(&self, state: u16) -> bool {
-        block_info(state).is_air
+        block_facts(state).is_air
     }
 
     fn is_solid(&self, state: u16) -> bool {
-        block_info(state).is_solid
+        block_facts(state).is_solid
     }
 
     fn is_liquid(&self, state: u16) -> bool {
-        block_info(state).is_liquid
+        block_facts(state).is_liquid
     }
 
     fn block_name(&self, state: u16) -> Option<&str> {
@@ -353,8 +353,24 @@ impl Extent for PumpkinExtent {
 impl WritableExtent for PumpkinExtent {
     async fn try_set_block(&mut self, position: BlockPos, block: &BlockValue) -> bool {
         let old = self.world.get_block_state_id(wit(position));
-        let actions =
-            u8::from(!block_info(old).is_air) | (u8::from(!block_info(block.state).is_air) << 1);
+        self.try_set_block_known(position, block, old).await
+    }
+
+    /// The same write, told the state that was just read at `position`.
+    ///
+    /// The hint is only the state the caller read a moment earlier in the same step,
+    /// with no suspension in between, so it is the state the protection check would
+    /// read here anyway. The block entity is still read at write time: the
+    /// protection check can suspend, and another actor can change the world while it
+    /// does.
+    async fn try_set_block_known(
+        &mut self,
+        position: BlockPos,
+        block: &BlockValue,
+        original: u16,
+    ) -> bool {
+        let actions = u8::from(!block_facts(original).is_air)
+            | (u8::from(!block_facts(block.state).is_air) << 1);
         if !crate::protection::allows(
             self.actor.as_deref(),
             &self.level,
@@ -444,45 +460,47 @@ pub fn render_key(properties: &[(String, String)]) -> String {
         .join(",")
 }
 
-/// The server's view of a block state, or a stand-in for an id it does not know.
+/// The few facts an edit asks about a block state.
+#[derive(Clone, Copy, Default)]
+struct BlockFacts {
+    is_air: bool,
+    is_solid: bool,
+    is_liquid: bool,
+}
+
+/// Block facts by state id, looked up at most once per state.
 ///
-/// Returning all-false rather than panicking matters because a mask asks about the
-/// state of every block in a selection, and an id the host does not recognise must
-/// not take the server down.
-fn block_info(state: u16) -> pumpkin_plugin_api::world::BlockState {
-    get_block_state_by_id(state).unwrap_or(pumpkin_plugin_api::world::BlockState {
-        id: state,
-        block_id: 0,
-        block_name: String::new(),
-        luminance: 0,
-        opacity: 0,
-        hardness: 0.0,
-        is_air: false,
-        is_liquid: false,
-        is_solid: false,
-        is_full_cube: false,
-        piston_behavior: pumpkin_plugin_api::world::PistonBehavior::Normal,
-        has_random_ticks: false,
-        burnable: false,
-        tool_required: false,
-        sided_transparency: false,
-        replaceable: false,
-        is_solid_block: false,
-        block_entity_type: 0,
-        instrument: pumpkin_plugin_api::world::NoteblockInstrument::Harp,
-        collision_shapes: Vec::new(),
-        outline_shapes: Vec::new(),
-        down_side_solid: false,
-        up_side_solid: false,
-        north_side_solid: false,
-        south_side_solid: false,
-        west_side_solid: false,
-        east_side_solid: false,
-        down_center_solid: false,
-        up_center_solid: false,
-        map_color: 0,
-        properties: Vec::new(),
-    })
+/// A mask asks about the same states once per block in the selection, and each
+/// `get_block_state_by_id` is a host call. Three booleans keep the cache small,
+/// where caching the whole `BlockState` (properties and both shape lists) would
+/// hold far more than is ever read.
+static BLOCK_FACTS: std::sync::OnceLock<std::sync::Mutex<Vec<Option<BlockFacts>>>> =
+    std::sync::OnceLock::new();
+
+/// The air/solid/liquid facts for `state`.
+///
+/// An id the host does not know is all-false rather than a panic: a mask asks about
+/// every block in a selection, and an unrecognised id must not take the server down.
+fn block_facts(state: u16) -> BlockFacts {
+    let cache = BLOCK_FACTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut facts = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let index = state as usize;
+    if facts.len() <= index {
+        facts.resize(index + 1, None);
+    }
+    if facts[index].is_none() {
+        facts[index] = Some(get_block_state_by_id(state).map_or_else(
+            BlockFacts::default,
+            |info| BlockFacts {
+                is_air: info.is_air,
+                is_solid: info.is_solid,
+                is_liquid: info.is_liquid,
+            },
+        ));
+    }
+    facts[index].unwrap_or_default()
 }
 
 /// Converts an engine position into the WIT's.

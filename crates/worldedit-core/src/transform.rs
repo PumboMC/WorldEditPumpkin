@@ -166,11 +166,46 @@ impl Transform {
         if self.is_identity() {
             return block.clone();
         }
-        let Some(info) = blocks.info(block.state) else {
+        let Some(state) = self.transform_state(block.state, blocks) else {
             return block.clone();
         };
-        let name = info.name.as_str();
-        let mut properties = info.properties.clone();
+        self.turn_entity(block, state)
+    }
+
+    /// [`Self::transform_block`], remembering the turned state for each source
+    /// state.
+    ///
+    /// A paste meets the same few hundred states millions of times, and turning one
+    /// costs a registry lookup plus a property walk, so the walk is done once per
+    /// distinct state and the cache lives for the whole paste. The cache stores
+    /// `None` for a state that cannot be turned, which is the same answer the
+    /// uncached call gives every time.
+    pub fn transform_block_cached(
+        &self,
+        block: &BlockValue,
+        blocks: &dyn BlockResolver,
+        states: &mut std::collections::HashMap<u16, Option<u16>>,
+    ) -> BlockValue {
+        if self.is_identity() {
+            return block.clone();
+        }
+        let state = *states
+            .entry(block.state)
+            .or_insert_with(|| self.transform_state(block.state, blocks));
+        let Some(state) = state else {
+            return block.clone();
+        };
+        self.turn_entity(block, state)
+    }
+
+    /// The turned block-state id, or `None` when the registry cannot resolve it.
+    ///
+    /// Kept apart from the block entity, which is not a function of the state: a
+    /// paste can cache this per state while the entity is still rewritten per block.
+    fn transform_state(&self, state: u16, blocks: &dyn BlockResolver) -> Option<u16> {
+        let info = blocks.info(state)?;
+        let name = info.name;
+        let mut properties = info.properties;
 
         // The four sides a fence joins in, turned as a set rather than one by one.
         // `transformState` does this first and on its own, because a block can have
@@ -202,26 +237,31 @@ impl Transform {
         // resolved before the walk. The resolver does not report a property's value
         // list, so the three-value case is recognised the way the port already
         // recognises an unknown state: by asking whether `axis=z` resolves at all.
-        let axis_values = self.axis_values(&properties, name, blocks);
+        let axis_values = self.axis_values(&properties, &name, blocks);
 
-        for (property, value) in properties.clone() {
+        // The snapshot is consumed here rather than cloned again: every value is
+        // read from the original and written into `properties`.
+        for (property, value) in original {
             let Some(turned) = self.turn_property(&property, &value, &axis_values) else {
                 continue;
             };
             set_property(&mut properties, &property, &turned);
         }
 
-        let Some(state) = blocks.resolve(name, &properties) else {
-            return block.clone();
-        };
+        blocks.resolve(&name, &properties)
+    }
 
+    /// The block with its state turned and its block entity carried over.
+    ///
+    /// A sign's `Rot` is rewritten; anything else is kept as it was. A block entity
+    /// that is not a sign, or a sign whose NBT could not be read, must not be
+    /// dropped: that would empty a copied chest or lose a sign's text just because
+    /// its rotation could not be rewritten.
+    fn turn_entity(&self, block: &BlockValue, state: u16) -> BlockValue {
         let entity = block
             .entity
             .as_deref()
             .and_then(|entity| self.turn_sign_entity(entity))
-            // A block entity that is not a sign, or a sign whose NBT could not be
-            // read, is carried over unchanged. Dropping it would empty a copied chest
-            // or lose a sign's text just because its rotation could not be rewritten.
             .or_else(|| block.entity.clone());
         match entity {
             Some(entity) => BlockValue::with_entity(state, entity),
@@ -442,7 +482,6 @@ fn direction_groups(
     property: &str,
     axis_values: &[String],
 ) -> Option<Vec<(String, Vec<Direction>)>> {
-    let sides = Direction::SIDES.to_vec();
     let group = |name: &str, directions: Vec<Direction>| (name.to_string(), directions);
     match property {
         "half" => Some(vec![
@@ -451,7 +490,7 @@ fn direction_groups(
         ]),
         "face" => Some(vec![
             group("up", vec![Direction::Up]),
-            group("wall", sides),
+            group("wall", Direction::SIDES.to_vec()),
             group("down", vec![Direction::Down]),
         ]),
         "hinge" => None,
@@ -472,12 +511,12 @@ fn direction_groups(
 }
 
 /// Whether two direction lists hold the same directions, in any order.
+///
+/// Both lists are sets of distinct directions - a group is written that way and a
+/// turn is a bijection - so an element-wise containment check is enough, and it
+/// does not allocate the two sorted copies a comparison would.
 fn same_set(left: &[Direction], right: &[Direction]) -> bool {
-    let mut left: Vec<Direction> = left.to_vec();
-    let mut right: Vec<Direction> = right.to_vec();
-    left.sort_unstable();
-    right.sort_unstable();
-    left == right
+    left.len() == right.len() && left.iter().all(|direction| right.contains(direction))
 }
 
 /// The value of `name` in a property list.
