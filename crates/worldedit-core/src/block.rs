@@ -86,6 +86,25 @@ pub trait BlockResolver {
     }
 }
 
+/// Whether `state` really has every property that was asked for.
+///
+/// A server may ignore a property it does not know and answer with the block's default
+/// state, so a resolved state is not proof that the properties were valid. A state the
+/// resolver cannot describe is given the benefit of the doubt.
+#[must_use]
+pub fn has_properties(
+    resolver: &dyn BlockResolver,
+    state: u16,
+    properties: &[(String, String)],
+) -> bool {
+    properties.is_empty()
+        || resolver.info(state).is_none_or(|info| {
+            properties
+                .iter()
+                .all(|property| info.properties.contains(property))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

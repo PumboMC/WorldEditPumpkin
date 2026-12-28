@@ -419,7 +419,10 @@ fn parse_block(text: &str, resolver: &dyn BlockResolver) -> Result<Pattern, Patt
         });
     }
 
-    let Some(state) = resolver.resolve(name, &properties) else {
+    let resolved = resolver
+        .resolve(name, &properties)
+        .filter(|state| crate::block::has_properties(resolver, *state, &properties));
+    let Some(state) = resolved else {
         return Err(if properties_text.trim().is_empty() {
             PatternError::UnknownBlock {
                 name: name.to_string(),
@@ -499,7 +502,11 @@ mod tests {
         fn info(&self, state: u16) -> Option<BlockStateInfo> {
             Some(BlockStateInfo {
                 name: format!("minecraft:test_{state}"),
-                properties: Vec::new(),
+                properties: match state {
+                    4 => vec![("axis".to_string(), "x".to_string())],
+                    5 => vec![("axis".to_string(), "y".to_string())],
+                    _ => Vec::new(),
+                },
             })
         }
 
