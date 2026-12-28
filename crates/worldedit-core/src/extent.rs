@@ -11,28 +11,23 @@ pub trait Extent {
     /// The block at `pos`, with its block entity NBT if it has one.
     fn get_block(&self, pos: BlockPos) -> BlockValue;
 
-    /// Writes `block` at `pos`, replacing whatever was there.
-    fn set_block(&mut self, pos: BlockPos, block: &BlockValue);
-
-    /// Attempt a write subject to platform protection. Refused writes must not
-    /// be counted or recorded in history by an edit job.
-    fn try_set_block(&mut self, pos: BlockPos, block: &BlockValue) -> bool {
-        self.set_block(pos, block);
-        true
-    }
-
     /// The lowest buildable Y in this world.
     fn min_y(&self) -> i32;
 
     /// The highest buildable Y in this world, inclusive.
     fn max_y(&self) -> i32;
 
-    /// Clears the block at `pos`, which also clears any block entity.
-    fn clear_block(&mut self, pos: BlockPos) {
-        self.set_block(pos, &BlockValue::new(self.air_state()));
-    }
-
     /// The block-state id for air, needed by [`Extent::clear_block`] and by the
     /// masks that treat "no block here" as a real state.
     fn air_state(&self) -> u16;
+}
+
+/// An extent that can apply writes, including any platform protection checks.
+#[allow(
+    async_fn_in_trait,
+    reason = "Pumpkin guest futures do not need to be Send"
+)]
+pub trait WritableExtent: Extent {
+    /// Writes a block and returns whether the edit was applied.
+    async fn try_set_block(&mut self, pos: BlockPos, block: &BlockValue) -> bool;
 }

@@ -266,6 +266,23 @@ mod tests {
         }
     }
 
+    impl Grid {
+        fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
+            let dimensions = self.region.dimensions();
+            let minimum = self.region.minimum();
+            if !self.region.contains(position) {
+                return;
+            }
+            let offset = position.offset(-minimum.x, -minimum.y, -minimum.z);
+            let index = offset.x as usize
+                + offset.y as usize * (dimensions.x * dimensions.z) as usize
+                + offset.z as usize * dimensions.x as usize;
+            if let Some(slot) = self.blocks.get_mut(index) {
+                *slot = block.clone();
+            }
+        }
+    }
+
     impl Extent for Grid {
         fn get_block(&self, position: BlockPos) -> BlockValue {
             let dimensions = self.region.dimensions();
@@ -281,21 +298,6 @@ mod tests {
                 .get(index)
                 .cloned()
                 .unwrap_or(BlockValue::new(self.air))
-        }
-
-        fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
-            let dimensions = self.region.dimensions();
-            let minimum = self.region.minimum();
-            if !self.region.contains(position) {
-                return;
-            }
-            let offset = position.offset(-minimum.x, -minimum.y, -minimum.z);
-            let index = offset.x as usize
-                + offset.y as usize * (dimensions.x * dimensions.z) as usize
-                + offset.z as usize * dimensions.x as usize;
-            if let Some(slot) = self.blocks.get_mut(index) {
-                *slot = block.clone();
-            }
         }
 
         fn min_y(&self) -> i32 {

@@ -303,8 +303,8 @@ pub fn boolean() -> &'static ArgumentType {
 /// The wording is `fawe.error.no-perm` verbatim (`strings.json:86`), which names the node
 /// the player is short of rather than restating that they are short of something: an
 /// operator who cannot `//set` needs to be told which node to grant.
-pub fn require(sender: &CommandSender, server: &Server, node: &str) -> Result<(), String> {
-    if sender.has_permission(server, node) {
+pub async fn require(sender: &CommandSender, node: &str) -> Result<(), String> {
+    if sender.has_permission(node.to_owned()).await {
         Ok(())
     } else {
         Err(no_permission(node))
@@ -341,7 +341,7 @@ pub fn fail(sender: &CommandSender, message: impl Into<String>) -> i32 {
 struct BlockSuggestions;
 
 impl CommandSuggestionHandler for BlockSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: CommandSender,
         _server: Server,
@@ -430,7 +430,7 @@ struct WordSuggestions {
 }
 
 impl CommandSuggestionHandler for WordSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: CommandSender,
         _server: Server,

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  WIT_TREE: 41421d83fdd0ca4de91eac0672f0cb1e9eb460be
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plugin
+      - run: rustup show
+        working-directory: plugin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugin
+      - run: cargo fetch --locked
+        working-directory: plugin
+      - name: Verify the plugin WIT matches the pinned tree
+        shell: pwsh
+        working-directory: plugin
+        run: tools/check-wit.ps1
+      - run: cargo fmt --check
+        working-directory: plugin
+      - run: cargo clippy --locked --offline --all-targets -- -D warnings
+        working-directory: plugin
+      - run: cargo test --locked --offline
+        working-directory: plugin
+      - run: cargo build --locked --offline --release --target wasm32-wasip3
+        working-directory: plugin

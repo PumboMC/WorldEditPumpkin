@@ -508,15 +508,15 @@ fn parse_groups(
         // the prefix covers everything after it. `stone,!dirt` is `not dirt`, not
         // `stone or not dirt`. Only `parse` above gets here for a leading sigil,
         // so anything still carrying one is mid-string.
-        if let Some(start) = token.start {
-            if let Some(sigil) = greedy_sigil(&token.text) {
-                let after = &input[start + 1..];
-                return match sigil {
-                    '!' => Ok(Mask::Not(Box::new(parse(after, resolver, bounds)?))),
-                    '>' => Ok(offset(parse(after, resolver, bounds)?, 0, -1, 0, bounds)),
-                    _ => Ok(offset(parse(after, resolver, bounds)?, 0, 1, 0, bounds)),
-                };
-            }
+        if let Some(start) = token.start
+            && let Some(sigil) = greedy_sigil(&token.text)
+        {
+            let after = &input[start + 1..];
+            return match sigil {
+                '!' => Ok(Mask::Not(Box::new(parse(after, resolver, bounds)?))),
+                '>' => Ok(offset(parse(after, resolver, bounds)?, 0, -1, 0, bounds)),
+                _ => Ok(offset(parse(after, resolver, bounds)?, 0, 1, 0, bounds)),
+            };
         }
         // A leading `&` or space starts a new intersection group; a leading `,`
         // stays inside the current one.
@@ -950,6 +950,15 @@ mod tests {
         }
     }
 
+    impl World {
+        fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
+            let index = self.index(position);
+            if let Some(slot) = self.states.get_mut(index) {
+                *slot = block.state;
+            }
+        }
+    }
+
     impl Extent for World {
         fn get_block(&self, position: BlockPos) -> BlockValue {
             if !self.region.contains(position) {
@@ -957,13 +966,6 @@ mod tests {
             }
             let index = self.index(position);
             BlockValue::new(self.states.get(index).copied().unwrap_or(AIR))
-        }
-
-        fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
-            let index = self.index(position);
-            if let Some(slot) = self.states.get_mut(index) {
-                *slot = block.state;
-            }
         }
 
         fn min_y(&self) -> i32 {

@@ -80,7 +80,7 @@ use std::marker::PhantomData;
 use worldedit_core::{
     block::{BlockResolver, BlockValue},
     clipboard::ClipboardHolder,
-    extent::Extent,
+    extent::{Extent, WritableExtent},
     mask::{self, Mask, MaskContext},
     math::BlockPos,
     pattern::{self, Pattern},
@@ -100,25 +100,24 @@ type Said = Result<String, String>;
 trait Sub {
     fn node() -> &'static str;
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said;
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said;
 }
 /// Wraps a [`Sub`] for the plugin API.
 ///
 /// Every handler is the same three lines — check the node, do the work, answer — and
 /// writing them out once per command is how one of them ends up skipping its check.
 struct Handler<T>(PhantomData<T>);
-impl<T: Sub + Send + Sync> CommandHandler for Handler<T> {
-    fn handle(
+impl<T: Sub + Send + Sync + 'static> CommandHandler for Handler<T> {
+    async fn handle(
         &self,
-
         sender: CommandSender,
-
         server: Server,
-
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        let said =
-            require(&sender, &server, T::node()).and_then(|()| T::run(&sender, &server, &args));
+        let said = match require(&sender, T::node()).await {
+            Ok(()) => T::run(&sender, &server, &args).await,
+            Err(problem) => Err(problem),
+        };
 
         Ok(answer(&sender, said))
     }
@@ -847,7 +846,7 @@ impl Sub for Overlay {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -908,7 +907,7 @@ impl Sub for Naturalize {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -996,7 +995,7 @@ impl Sub for Fill {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1048,7 +1047,7 @@ impl Sub for FillRaise {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1131,7 +1130,7 @@ impl<const ABOVE: bool> Sub for Remove<ABOVE> {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1255,7 +1254,7 @@ impl Sub for Pos1 {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let position = anchor(sender, args, "position")?;
 
         select(sender, Some(position), None)
@@ -1268,7 +1267,7 @@ impl Sub for Pos2 {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let position = anchor(sender, args, "position")?;
 
         select(sender, None, Some(position))
@@ -1285,7 +1284,7 @@ impl Sub for Sel {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let (clear, caption) = sel_action(optional_word(args, "selector")?.as_deref())?;
 
         if clear {
@@ -1334,7 +1333,7 @@ impl Sub for Desel {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
         state::sessions().with(&sender.get_name(), Session::clear_selection);
 
         Ok(selection_cleared().to_string())
@@ -1352,7 +1351,7 @@ impl<const OUTSET: bool> Sub for Resize<OUTSET> {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let amount = integer(args, "amount")?;
 
         // `-h` moves only the horizontal faces and `-v` only the vertical one, so a
@@ -1397,7 +1396,7 @@ impl Sub for Contract {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let amount = integer(args, "amount")?;
 
         let direction = direction_arg(sender, args)?;
@@ -1430,7 +1429,7 @@ impl Sub for Shift {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let amount = integer(args, "amount")?;
 
         let direction = direction_arg(sender, args)?;
@@ -1514,7 +1513,7 @@ impl Sub for Size {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         // `//size -c` reports the clipboard instead of the selection. FAWE's switch is
 
         // spelled `-c`; a `bool` argument here parses `true`/`false`, so the spelling is
@@ -1691,7 +1690,7 @@ impl Sub for Count {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1729,7 +1728,7 @@ impl Sub for Chunk {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1768,7 +1767,7 @@ impl Sub for Set {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1806,7 +1805,7 @@ impl Sub for Air {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1832,7 +1831,7 @@ impl Sub for Replace {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1874,7 +1873,7 @@ impl Sub for Center {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1898,7 +1897,7 @@ impl Sub for Walls {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1922,7 +1921,7 @@ impl Sub for Faces {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1949,7 +1948,7 @@ impl<const HOLLOW: bool> Sub for Sphere<HOLLOW> {
         nodes::SHAPE
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -1993,7 +1992,7 @@ impl<const HOLLOW: bool> Sub for Cyl<HOLLOW> {
         nodes::SHAPE
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -2057,7 +2056,7 @@ impl Sub for Line {
         nodes::SHAPE
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -2089,7 +2088,7 @@ impl Sub for Copy {
         nodes::CLIPBOARD
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -2134,7 +2133,7 @@ impl Sub for Cut {
         nodes::CLIPBOARD
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -2188,7 +2187,7 @@ impl Sub for Paste {
         nodes::CLIPBOARD
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -2247,7 +2246,7 @@ impl Sub for Rotate {
         nodes::CLIPBOARD
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let angle = number(args, "angle")?;
 
         if !angle.is_finite() {
@@ -2282,7 +2281,7 @@ impl Sub for Flip {
         nodes::CLIPBOARD
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         // FAWE's default is `Direction.AIM` — the direction the player is looking —
 
         // not the X axis. The mirror is built as `direction.abs() * -2 + 1`, which
@@ -2331,7 +2330,7 @@ impl Sub for ClearClipboard {
         nodes::CLIPBOARD
     }
 
-    fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
         let cleared = state::sessions().with(&sender.get_name(), |session| {
             let had = session.clipboard().is_some();
 
@@ -2354,7 +2353,7 @@ impl Sub for Undo {
         nodes::HISTORY
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         replay_history(sender, _server, args, Direction::Undo)
     }
 }
@@ -2365,7 +2364,7 @@ impl Sub for Redo {
         nodes::HISTORY
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         replay_history(sender, _server, args, Direction::Redo)
     }
 }
@@ -2434,7 +2433,7 @@ impl Sub for ClearHistory {
         nodes::HISTORY
     }
 
-    fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
         jobs::enqueue_clear_history(&sender.get_name());
 
         Ok("History clearing queued.".to_string())
@@ -2447,7 +2446,7 @@ impl Sub for Gmask {
         nodes::LIMIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let player = sender.get_name();
 
         match optional_word(args, "mask")? {
@@ -2493,7 +2492,7 @@ impl Sub for Limit {
         nodes::LIMIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let player = sender.get_name();
 
         // The number `//limit` reports is the one the session now carries, so it has to be
@@ -2551,7 +2550,7 @@ impl Sub for WorldCmd {
         nodes::LIMIT
     }
 
-    fn run(_sender: &CommandSender, server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(_sender: &CommandSender, server: &Server, args: &ConsumedArgs) -> Said {
         let name = match optional_word(args, "name")? {
             None => return Ok(world_caption(None)),
 
@@ -2603,7 +2602,7 @@ impl Sub for Schem {
         nodes::CLIPBOARD
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let sub = word(args, "action")?;
 
         let settings = state::config();
@@ -2821,7 +2820,7 @@ impl Sub for Hollow {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -2865,7 +2864,7 @@ impl Sub for Wand {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         // FAWE's default is a wooden axe, which is odd enough to be unlikely to be in
         // a player's inventory already.
         let item =
@@ -2877,10 +2876,12 @@ impl Sub for Wand {
 
         let inventory = player.get_inventory();
 
-        inventory.set_item_in_hand(
-            pumpkin_plugin_api::wit::pumpkin::plugin::common::Hand::Right,
-            Some(pumpkin_plugin_api::ItemStack::new(&item, 1)),
-        );
+        inventory
+            .set_item_in_hand(
+                pumpkin_plugin_api::wit::pumpkin::plugin::common::Hand::Right,
+                Some(pumpkin_plugin_api::ItemStack::new(&item, 1)),
+            )
+            .await;
 
         let name = sender.get_name();
 
@@ -2911,7 +2912,7 @@ impl Sub for ReplaceNear {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -2961,7 +2962,7 @@ impl Sub for Up {
         nodes::SELECTION
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let distance = integer(args, "distance")?;
 
         let player = sender
@@ -2988,11 +2989,15 @@ impl Sub for Up {
 
         let under = to.offset(0, -1, 0);
 
-        extent.set_block(under, &glass.next(under));
+        if !extent.try_set_block(under, &glass.next(under)).await {
+            return Err("Could not place the platform.".to_owned());
+        }
 
         let world = standing_in(sender)?;
 
-        player.teleport((x, y + f64::from(distance), z), None, None, world);
+        player
+            .teleport((x, y + f64::from(distance), z), None, None, world)
+            .await;
 
         Ok(format!("Moved up {distance} block(s) to {}.", show(to)))
     }
@@ -3009,7 +3014,7 @@ impl Sub for Move {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let world = standing_in(sender)?;
@@ -3102,7 +3107,7 @@ impl Sub for Stack {
         nodes::EDIT
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -3215,7 +3220,7 @@ impl<const HOLLOW: bool> Sub for Pyramid<HOLLOW> {
         nodes::SHAPE
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -3255,7 +3260,7 @@ impl<const HOLLOW: bool> Sub for Cone<HOLLOW> {
         nodes::SHAPE
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;
@@ -3335,7 +3340,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             let extent = here(sender, &state::config())?;
 
             // The pattern is resolved now rather than on the click so a typo is reported
@@ -3367,7 +3372,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             equip(
                 sender,
                 Brush::Set {
@@ -3386,7 +3391,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             let extent = here(sender, &state::config())?;
 
             let pattern = word(args, "pattern")?;
@@ -3415,7 +3420,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             let extent = here(sender, &state::config())?;
 
             let pattern = word(args, "pattern")?;
@@ -3440,7 +3445,7 @@ mod brushes {
             nodes::CLIPBOARD
         }
 
-        fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
             let player = sender.get_name();
 
             if state::sessions().with(&player, |session| session.clipboard().is_none()) {
@@ -3458,7 +3463,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             equip(
                 sender,
                 Brush::Snow {
@@ -3475,7 +3480,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             let extent = here(sender, &state::config())?;
 
             let pattern = word(args, "pattern")?;
@@ -3500,7 +3505,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             let extent = here(sender, &state::config())?;
 
             let pattern = word(args, "pattern")?;
@@ -3525,7 +3530,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             equip(
                 sender,
                 Brush::Smooth {
@@ -3546,7 +3551,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             let extent = here(sender, &state::config())?;
 
             let pattern = word(args, "pattern")?;
@@ -3586,7 +3591,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             let extent = here(sender, &state::config())?;
 
             let pattern = word(args, "pattern")?;
@@ -3612,7 +3617,7 @@ mod brushes {
             nodes::EDIT
         }
 
-        fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
             let player = sender.get_name();
 
             let had = state::sessions().with(&player, |session| {
@@ -3647,7 +3652,7 @@ impl Sub for Info {
         nodes::INFO
     }
 
-    fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let settings = state::config();
 
         let extent = here(sender, &settings)?;

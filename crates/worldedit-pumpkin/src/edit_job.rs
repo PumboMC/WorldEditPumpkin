@@ -3,7 +3,7 @@
 use worldedit_core::{
     block::{BlockResolver, BlockValue},
     edit::{EditJob, ReplayJob, StopReason},
-    extent::Extent,
+    extent::WritableExtent,
     history::ChangeSet,
     math::BlockPos,
 };
@@ -43,14 +43,14 @@ pub struct Progress {
 /// one blocking call, which is FAWE's central idea: a synchronous `//set` of a
 /// million blocks would stall the tick for every player on the server. Returning
 /// `None` means there is more to do and the caller should come back next tick.
-pub fn tick<'a>(
+pub async fn tick<'a>(
     job: &mut EditJob<'a>,
-    extent: &mut dyn Extent,
+    extent: &mut impl WritableExtent,
     resolver: &dyn BlockResolver,
     budget: usize,
     limit: Option<usize>,
 ) -> Option<Progress> {
-    let reason = job.step(extent, resolver, budget);
+    let reason = job.step(extent, resolver, budget).await;
     if !reason.finished() {
         return None;
     }
@@ -74,12 +74,12 @@ pub fn tick<'a>(
 /// Only for edits whose positions are already in memory and whose size is known to
 /// be small: a shape command's positions, or `//paste` of a clipboard the player
 /// just copied. A selection-sized edit has to go through [`tick`].
-pub fn run(
+pub async fn run(
     job: EditJob<'_>,
-    extent: &mut dyn Extent,
+    extent: &mut impl WritableExtent,
     resolver: &dyn BlockResolver,
 ) -> (Outcome, ChangeSet) {
-    let changes = job.run(extent, resolver);
+    let changes = job.run(extent, resolver).await;
     (
         Outcome::Finished {
             affected: changes.affected(),
@@ -134,18 +134,26 @@ pub struct ReplayStep {
 /// Unlike an edit, a replay is bounded by the size of a change set the player
 /// already accepted once, so it runs in one go rather than over several ticks.
 #[must_use]
-pub fn replay(extent: &mut dyn Extent, steps: Vec<ReplayStep>) -> ChangeSet {
+pub async fn replay(extent: &mut impl WritableExtent, steps: Vec<ReplayStep>) -> ChangeSet {
     ReplayJob::new(Box::new(
         steps
             .into_iter()
             .map(|step| (step.position, step.block, step.clears)),
     ))
     .run(extent)
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn complete_edit(future: impl std::future::Future<Output = ()>) {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(future.as_mut(), &mut context).is_ready());
+    }
+    use worldedit_core::extent::Extent;
     use worldedit_core::{
         block::BlockStateInfo,
         mask::Mask,
@@ -216,19 +224,21 @@ mod tests {
         }
     }
 
+    impl World {
+        fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
+            let index = self.index(position);
+            if let Some(slot) = self.blocks.get_mut(index) {
+                *slot = block.clone();
+            }
+        }
+    }
+
     impl Extent for World {
         fn get_block(&self, position: BlockPos) -> BlockValue {
             self.blocks
                 .get(self.index(position))
                 .cloned()
                 .unwrap_or_default()
-        }
-
-        fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
-            let index = self.index(position);
-            if let Some(slot) = self.blocks.get_mut(index) {
-                *slot = block.clone();
-            }
         }
 
         fn min_y(&self) -> i32 {
@@ -244,6 +254,13 @@ mod tests {
         }
     }
 
+    impl WritableExtent for World {
+        async fn try_set_block(&mut self, pos: BlockPos, block: &BlockValue) -> bool {
+            self.set_block(pos, block);
+            true
+        }
+    }
+
     fn pattern(text: &str) -> Pattern {
         worldedit_core::pattern::parse(text, &TestBlocks).expect("the pattern should parse")
     }
@@ -256,99 +273,110 @@ mod tests {
     /// done, or a large `//set` would silently stop after the first budget.
     #[test]
     fn a_budgeted_edit_comes_back_until_it_is_finished() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
-        let mut world = World::air(region);
-        let mut job = EditJob::new(selection(region), pattern("stone"));
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
+            let mut world = World::air(region);
+            let mut job = EditJob::new(selection(region), pattern("stone"));
 
-        let mut ticks = 0;
-        let changes = loop {
-            match tick(&mut job, &mut world, &TestBlocks, 4, None) {
-                None => ticks += 1,
-                Some(progress) => {
-                    assert!(progress.changes.affected() == 10);
-                    assert_eq!(progress.outcome, Outcome::Finished { affected: 10 });
-                    break progress.changes;
+            let mut ticks = 0;
+            let changes = loop {
+                match tick(&mut job, &mut world, &TestBlocks, 4, None).await {
+                    None => ticks += 1,
+                    Some(progress) => {
+                        assert!(progress.changes.affected() == 10);
+                        assert_eq!(progress.outcome, Outcome::Finished { affected: 10 });
+                        break progress.changes;
+                    }
                 }
-            }
-            assert!(ticks < 10, "the edit should not need this many ticks");
-        };
-        assert_eq!(
-            ticks, 2,
-            "ten blocks at four per tick is three ticks, last one empty"
-        );
-        assert_eq!(world.get_block(BlockPos::new(9, 0, 0)).state, 1);
-        drop(changes);
+                assert!(ticks < 10, "the edit should not need this many ticks");
+            };
+            assert_eq!(
+                ticks, 2,
+                "ten blocks at four per tick is three ticks, last one empty"
+            );
+            assert_eq!(world.get_block(BlockPos::new(9, 0, 0)).state, 1);
+            drop(changes);
+        });
     }
 
     /// The undo has to put the original blocks back, and redo has to put the new
     /// ones back again.
     #[test]
     fn undo_then_redo_returns_to_the_same_world() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
-        let mut world = World::air(region);
-        let (_, changes) = run(
-            EditJob::new(selection(region), pattern("stone")),
-            &mut world,
-            &TestBlocks,
-        );
-        assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 1);
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let mut world = World::air(region);
+            let (_, changes) = run(
+                EditJob::new(selection(region), pattern("stone")),
+                &mut world,
+                &TestBlocks,
+            )
+            .await;
+            assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 1);
 
-        let air = BlockValue::new(AIR);
-        let undo = replay(&mut world, replay_steps(&changes, true, air.clone()));
-        assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, AIR);
+            let air = BlockValue::new(AIR);
+            let undo = replay(&mut world, replay_steps(&changes, true, air.clone())).await;
+            assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, AIR);
 
-        let redo = replay(&mut world, replay_steps(&changes, false, air));
-        assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 1);
-        // The undo is itself recorded, so it can be redone back.
-        assert_eq!(undo.affected(), 3);
-        assert_eq!(redo.affected(), 3);
+            let redo = replay(&mut world, replay_steps(&changes, false, air)).await;
+            assert_eq!(world.get_block(BlockPos::new(1, 0, 0)).state, 1);
+            // The undo is itself recorded, so it can be redone back.
+            assert_eq!(undo.affected(), 3);
+            assert_eq!(redo.affected(), 3);
+        });
     }
 
     /// The message for a limit has to name the limit the player actually had, or
     /// raising `block-limit` would not fix what they were told to do.
     #[test]
     fn a_block_limit_is_reported_with_its_value() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
-        let mut world = World::air(region);
-        let mut job = EditJob::new(selection(region), pattern("stone")).with_limit(4);
-        let progress = tick(&mut job, &mut world, &TestBlocks, usize::MAX, Some(4))
-            .expect("the limit stops the edit");
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
+            let mut world = World::air(region);
+            let mut job = EditJob::new(selection(region), pattern("stone")).with_limit(4);
+            let progress = tick(&mut job, &mut world, &TestBlocks, usize::MAX, Some(4))
+                .await
+                .expect("the limit stops the edit");
 
-        // The edit stops ON the fourth change, not after a fifth. Java's `LimitExtent`
-        // calls `limit.THROW_MAX_CHANGES()` before delegating the write and
-        // `FaweLimit` throws on `decrementAndGet() < 0`, so with a limit of N the
-        // writes 1..N succeed and write N+1 is refused before it happens. The old
-        // behaviour tested the limit after writing, so `//limit 4` changed five blocks.
-        // The limit itself is still reported so the player knows what to raise.
-        assert_eq!(
-            progress.outcome,
-            Outcome::TooManyBlocks {
-                affected: 4,
-                limit: 4
-            }
-        );
+            // The edit stops ON the fourth change, not after a fifth. Java's `LimitExtent`
+            // calls `limit.THROW_MAX_CHANGES()` before delegating the write and
+            // `FaweLimit` throws on `decrementAndGet() < 0`, so with a limit of N the
+            // writes 1..N succeed and write N+1 is refused before it happens. The old
+            // behaviour tested the limit after writing, so `//limit 4` changed five blocks.
+            // The limit itself is still reported so the player knows what to raise.
+            assert_eq!(
+                progress.outcome,
+                Outcome::TooManyBlocks {
+                    affected: 4,
+                    limit: 4
+                }
+            );
+        });
     }
 
     /// A mask narrows an edit, and the limit counts only what it changed.
     #[test]
     fn a_mask_and_a_limit_apply_together() {
-        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
-        let mut world = World::air(region);
-        for x in 0..3 {
-            world.set_block(BlockPos::new(x, 0, 0), &BlockValue::new(2));
-        }
-        let mask = worldedit_core::mask::parse("dirt", &TestBlocks, (-64, 319))
-            .expect("the mask should parse");
-        let (_, changes) = run(
-            EditJob::new(selection(region), pattern("stone")).with_mask(mask),
-            &mut world,
-            &TestBlocks,
-        );
-        assert_eq!(
-            changes.affected(),
-            3,
-            "only the three dirt blocks were changed"
-        );
-        let _ = Mask::AlwaysTrue;
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(9, 0, 0));
+            let mut world = World::air(region);
+            for x in 0..3 {
+                world.set_block(BlockPos::new(x, 0, 0), &BlockValue::new(2));
+            }
+            let mask = worldedit_core::mask::parse("dirt", &TestBlocks, (-64, 319))
+                .expect("the mask should parse");
+            let (_, changes) = run(
+                EditJob::new(selection(region), pattern("stone")).with_mask(mask),
+                &mut world,
+                &TestBlocks,
+            )
+            .await;
+            assert_eq!(
+                changes.affected(),
+                3,
+                "only the three dirt blocks were changed"
+            );
+            let _ = Mask::AlwaysTrue;
+        });
     }
 }

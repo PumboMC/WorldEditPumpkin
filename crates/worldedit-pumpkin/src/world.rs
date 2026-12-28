@@ -12,7 +12,7 @@ use pumpkin_plugin_api::{
 // `Registry` needs no world handle, so a name can be resolved without one.
 use worldedit_core::{
     block::{BlockResolver, BlockStateInfo, BlockValue},
-    extent::Extent,
+    extent::{Extent, WritableExtent},
     math::BlockPos,
     schematic,
     shape::Bounds,
@@ -238,7 +238,7 @@ impl PumpkinExtent {
         self.denied
     }
 
-    fn write_block(&mut self, position: BlockPos, block: &BlockValue) -> bool {
+    async fn write_block(&mut self, position: BlockPos, block: &BlockValue) -> bool {
         let entity = match block
             .entity
             .as_deref()
@@ -252,11 +252,13 @@ impl PumpkinExtent {
             }
         };
         if self.world.get_block_entity_nbt(wit(position)).is_some() {
-            self.world.set_block_state(
-                wit(position),
-                self.air,
-                update_flags() | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK,
-            );
+            self.world
+                .set_block_state(
+                    wit(position),
+                    self.air,
+                    update_flags() | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK,
+                )
+                .await;
         }
         let flags = if entity.is_some() {
             update_flags() | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
@@ -264,7 +266,8 @@ impl PumpkinExtent {
             update_flags()
         };
         self.world
-            .set_block_state(wit(position), block.state, flags);
+            .set_block_state(wit(position), block.state, flags)
+            .await;
         if let Some(entity) = entity
             && let Err(error) = self.world.set_block_entity_nbt(wit(position), &entity)
         {
@@ -315,27 +318,6 @@ impl Extent for PumpkinExtent {
         }
     }
 
-    fn set_block(&mut self, position: BlockPos, block: &BlockValue) {
-        self.try_set_block(position, block);
-    }
-
-    fn try_set_block(&mut self, position: BlockPos, block: &BlockValue) -> bool {
-        let old = self.world.get_block_state_id(wit(position));
-        let actions =
-            u8::from(!block_info(old).is_air) | (u8::from(!block_info(block.state).is_air) << 1);
-        if !crate::protection::allows(
-            self.actor.as_deref(),
-            &self.level,
-            &self.dimension,
-            position,
-            if actions == 0 { 3 } else { actions },
-        ) {
-            self.denied += 1;
-            return false;
-        }
-        self.write_block(position, block)
-    }
-
     fn min_y(&self) -> i32 {
         self.min_y
     }
@@ -346,6 +328,27 @@ impl Extent for PumpkinExtent {
 
     fn air_state(&self) -> u16 {
         self.air
+    }
+}
+
+impl WritableExtent for PumpkinExtent {
+    async fn try_set_block(&mut self, position: BlockPos, block: &BlockValue) -> bool {
+        let old = self.world.get_block_state_id(wit(position));
+        let actions =
+            u8::from(!block_info(old).is_air) | (u8::from(!block_info(block.state).is_air) << 1);
+        if !crate::protection::allows(
+            self.actor.as_deref(),
+            &self.level,
+            &self.dimension,
+            position,
+            if actions == 0 { 3 } else { actions },
+        )
+        .await
+        {
+            self.denied += 1;
+            return false;
+        }
+        self.write_block(position, block).await
     }
 }
 

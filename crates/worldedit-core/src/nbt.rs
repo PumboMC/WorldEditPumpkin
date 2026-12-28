@@ -195,8 +195,11 @@ fn read_payload(kind: u8, input: &mut &[u8]) -> Result<Value, NbtError> {
             let count = read_count(input)? as usize;
             need(count * 4)?;
             let items = input[..count * 4]
-                .chunks_exact(4)
-                .map(|chunk| i32::from_be_bytes(chunk.try_into().expect("four bytes")))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_be_bytes)
                 .collect();
             *input = &input[count * 4..];
             Value::IntArray(items)
@@ -208,8 +211,11 @@ fn read_payload(kind: u8, input: &mut &[u8]) -> Result<Value, NbtError> {
                 .ok_or(NbtError::Malformed("long array length overflow"))?;
             need(bytes)?;
             let items = input[..bytes]
-                .chunks_exact(8)
-                .map(|chunk| i64::from_be_bytes(chunk.try_into().expect("eight bytes")))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(i64::from_be_bytes)
                 .collect();
             *input = &input[bytes..];
             Value::LongArray(items)

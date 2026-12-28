@@ -12,6 +12,6 @@ authors.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-pumpkin-plugin-api = "=0.2.1"
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "6f6321a824462476d958f854b29c11bf005e6993" }
 tracing.workspace = true
 worldedit-core = { path = "../worldedit-core" }
