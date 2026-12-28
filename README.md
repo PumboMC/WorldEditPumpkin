@@ -92,3 +92,6 @@ cargo build --locked --offline --release --target wasm32-wasip3 -p worldedit-pum
 The Rust 1.100.0 toolchain and WASIp3 target are pinned in `rust-toolchain.toml`.
 The manifest pins the plugin API 0.2 SDK to the Pumpkin 0.3.0 release.
 
+## License
+
+WorldEdit for Pumpkin is licensed under the [GNU General Public License v3.0](LICENSE) or later.
