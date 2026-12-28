@@ -1,6 +1,6 @@
 [package]
 name = "worldedit-pumpkin"
-description = "FastAsyncWorldEdit for Pumpkin: selection, edit and history commands compiled to a Wasm component"
+description = "A world editor built from the ground up for Pumpkin, modeled on FastAsyncWorldEdit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

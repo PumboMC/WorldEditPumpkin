@@ -4,7 +4,8 @@
 //! server tick: a synchronous `//set` of a million blocks would stall the tick for
 //! every player on the server. A Wasm guest cannot reach Pumpkin's worker threads,
 //! so the same idea is expressed as a per-tick block budget driven by the plugin
-//! scheduler — [`tick`] advances the first queued edit by `blocks-per-tick` and stops.
+//! scheduler — [`tick`] works through the queue until the tick's share is used up. Who
+//! goes next and how the tick is divided is decided in [`queue`](crate::queue).
 //!
 //! ## Why the queue is not locked while advancing
 //!
@@ -17,6 +18,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use pumpkin_plugin_api::{Server, text::TextComponent};
 use worldedit_core::{
@@ -31,7 +33,10 @@ use worldedit_core::{
 };
 
 use crate::{
-    edit_job, state,
+    config::Config,
+    edit_job,
+    queue::{Entry, Kind, Queue, TickBudget},
+    state,
     world::{PumpkinExtent, Registry},
 };
 
@@ -119,14 +124,57 @@ enum Work {
     Biome(Box<BiomeJob<'static>>),
 }
 
+/// How an edit came to its end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// It covered everything it was asked to.
+    Done,
+    /// It reached the block limit.
+    Limited,
+    /// The player cancelled it.
+    Cancelled,
+}
+
+impl Ending {
+    fn new(limited: bool) -> Self {
+        if limited { Self::Limited } else { Self::Done }
+    }
+}
+
+impl Work {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Edit(_) => Kind::Edit,
+            Self::Paste(_) => Kind::Paste,
+            Self::Biome(_) => Kind::Biome,
+        }
+    }
+
+    fn affected(&self) -> usize {
+        match self {
+            Self::Edit(job) => job.affected(),
+            Self::Paste(job) => job.affected(),
+            Self::Biome(job) => job.visited(),
+        }
+    }
+
+    fn take_changes(&mut self) -> ChangeSet {
+        match self {
+            Self::Edit(job) => job.take_changes(),
+            Self::Paste(job) => job.take_changes(),
+            Self::Biome(job) => job.take_changes(),
+        }
+    }
+}
+
 impl Pending {
-    /// Advances the edit by one tick's worth of blocks.
+    /// Advances the edit by one slice of a tick.
     ///
     /// Returns the recorded change set once the edit is over, and `None` while
-    /// there is more to do. `budget` is passed in rather than stored because
-    /// `blocks-per-tick` is re-read each tick, so a config reload takes effect on
-    /// the edit already running.
-    async fn advance(&mut self, budget: usize) -> Option<(ChangeSet, bool)> {
+    /// there is more to do. `budget` is passed in rather than stored because the
+    /// settings are re-read each tick, so a config reload takes effect on the edit
+    /// already running.
+    async fn advance(&mut self, budget: usize) -> Option<(ChangeSet, Ending)> {
         // Destructured so the world is borrowed mutably and the registry immutably at
         // the same time, which is the pair of borrows a pattern edit needs: one to
         // write the block, one to name it.
@@ -145,19 +193,24 @@ impl Pending {
                     .map(|progress| {
                         let limited =
                             matches!(progress.outcome, edit_job::Outcome::TooManyBlocks { .. });
-                        (progress.changes, limited)
+                        (progress.changes, Ending::new(limited))
                     })
             }
             Work::Paste(job) => {
                 let reason = job.step(extent, budget).await;
-                reason
-                    .finished()
-                    .then(|| (job.take_changes(), reason == StopReason::TooManyBlocks))
+                reason.finished().then(|| {
+                    (
+                        job.take_changes(),
+                        Ending::new(reason == StopReason::TooManyBlocks),
+                    )
+                })
             }
             Work::Biome(job) => {
                 let resolver: &dyn BlockResolver = registry;
                 let reason = job.step(extent, resolver, budget).await;
-                reason.finished().then(|| (job.take_changes(), false))
+                reason
+                    .finished()
+                    .then(|| (job.take_changes(), Ending::Done))
             }
         }
     }
@@ -167,9 +220,19 @@ impl Pending {
     /// The one line this edit produces. It is here rather than at queue time because
     /// the caption is templated on the block count, and the block count is what the
     /// edit is only now in a position to report.
-    fn finish(self, server: &Server, mut changes: ChangeSet, limited: bool) {
+    fn finish(&self, server: &Server, mut changes: ChangeSet, ending: Ending) {
         let affected = changes.affected();
-        if limited {
+        if ending == Ending::Cancelled {
+            send(
+                server,
+                &self.player,
+                &format!(
+                    "Edit cancelled: {}. Use //undo to revert them.",
+                    changed_summary(affected, changes.biomes_affected())
+                ),
+            );
+        }
+        if ending == Ending::Limited {
             send(
                 server,
                 &self.player,
@@ -225,23 +288,45 @@ impl Pending {
         }
 
         let count = visited.unwrap_or(affected);
-        if !limited && let Some(caption) = self.caption.render(count) {
+        if ending == Ending::Done
+            && let Some(caption) = self.caption.render(count)
+        {
             send(server, &self.player, &caption);
         }
     }
 }
 
 /// The edits currently in flight.
-///
-/// Empty until a command queues one, and a `Mutex<Vec<_>>` rather than a `OnceLock`
-/// because there is nothing to construct: the queue is only appended to and drained.
 enum Queued {
-    Edit(Pending),
+    Edit(Box<Pending>),
     Replay(ReplayPending),
     Clear { player: String, session_id: u64 },
 }
 
-static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
+impl Queued {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Edit(edit) => edit.work.kind(),
+            Self::Replay(_) | Self::Clear { .. } => Kind::History,
+        }
+    }
+
+    /// How much this job has done so far.
+    fn affected(&self) -> usize {
+        match self {
+            Self::Edit(edit) => edit.work.affected(),
+            Self::Replay(replay) => {
+                let active = replay.active.as_ref();
+                replay.changed
+                    + replay.biomes_changed
+                    + active.map_or(0, |active| active.job.applied())
+            }
+            Self::Clear { .. } => 0,
+        }
+    }
+}
+
+static QUEUE: Mutex<Queue<Queued>> = Mutex::new(Queue::new());
 static ADVANCING: AtomicBool = AtomicBool::new(false);
 
 struct TickGuard;
@@ -399,7 +484,77 @@ pub fn enqueue_biome(
 
 /// Appends to the queue.
 fn push(pending: Pending) {
-    lock().push(Queued::Edit(pending));
+    let player = pending.player.clone();
+    lock().push(&player, Queued::Edit(Box::new(pending)));
+}
+
+/// Refuses an edit made of `parts` jobs when the queue has no room for it.
+///
+/// Asked before anything is queued, so that a `//move` is never cut in half.
+pub fn check_room(player: &str, parts: usize) -> Result<(), String> {
+    let settings = state::config();
+    let queue = lock();
+    room(&settings, queue.waiting(player), queue.len(), parts)
+}
+
+/// The rule behind [`check_room`].
+fn room(settings: &Config, own: usize, all: usize, parts: usize) -> Result<(), String> {
+    if let Some(most) = settings.max_queued_edits_per_player
+        && own > 0
+        && own + parts > most
+    {
+        return Err(format!(
+            "You already have {own} edits queued (limit {most}). Wait for them, or use //cancel."
+        ));
+    }
+    if let Some(most) = settings.max_queued_edits
+        && all > 0
+        && all + parts > most
+    {
+        return Err(format!(
+            "The edit queue is full ({all} of {most}). Try again in a moment."
+        ));
+    }
+    Ok(())
+}
+
+/// Cancels a player's queued and running work, and returns how many jobs that is.
+pub fn cancel(player: &str) -> usize {
+    lock().cancel(player)
+}
+
+/// What is queued, for `/worldedit queue`: everyone's, or only `player`'s own.
+pub fn describe(player: &str, everyone: bool) -> String {
+    const SHOWN: usize = 10;
+    let queue = lock();
+    if queue.is_empty() {
+        return "No edits are queued.".to_owned();
+    }
+    let mut lines = vec![format!(
+        "{} queued, {} of them yours.",
+        queue.len(),
+        queue.waiting(player)
+    )];
+    let mut hidden = 0;
+    for entry in queue
+        .entries()
+        .filter(|entry| everyone || entry.player == player)
+    {
+        if lines.len() > SHOWN {
+            hidden += 1;
+            continue;
+        }
+        lines.push(format!(
+            "{}: {}, {} done",
+            entry.player,
+            entry.job.kind().label(),
+            entry.job.affected()
+        ));
+    }
+    if hidden > 0 {
+        lines.push(format!("and {hidden} more"));
+    }
+    lines.join("\n")
 }
 
 struct ReplayActive {
@@ -421,7 +576,7 @@ struct ReplayPending {
 /// Queue history replay behind edits already requested by this player.
 pub fn enqueue_replay(player: &str, undo: bool, times: usize) {
     let session_id = state::sessions().entry(player).id();
-    lock().push(Queued::Replay(ReplayPending {
+    let replay = ReplayPending {
         player: player.to_owned(),
         session_id,
         undo,
@@ -430,7 +585,8 @@ pub fn enqueue_replay(player: &str, undo: bool, times: usize) {
         changed: 0,
         biomes_changed: 0,
         active: None,
-    }));
+    };
+    lock().push(player, Queued::Replay(replay));
 }
 
 /// What a history replay changed, naming biome cells only when there were any.
@@ -445,10 +601,11 @@ fn changed_summary(blocks: usize, biomes: usize) -> String {
 /// Clear history in queue order, so it cannot race a replay or an edit finishing.
 pub fn enqueue_clear_history(player: &str) {
     let session_id = state::sessions().entry(player).id();
-    lock().push(Queued::Clear {
+    let clear = Queued::Clear {
         player: player.to_owned(),
         session_id,
-    });
+    };
+    lock().push(player, clear);
 }
 
 fn session_exists(player: &str, session_id: u64) -> bool {
@@ -458,6 +615,33 @@ fn session_exists(player: &str, session_id: u64) -> bool {
 }
 
 impl ReplayPending {
+    /// Stops part-way. What was replayed moves to the other stack and the rest stays
+    /// where it was, so both halves can still be undone or redone.
+    fn cancel(mut self, server: &Server) {
+        if let Some(mut active) = self.active.take() {
+            active.job.stop();
+            let (rest, applied) = active.job.into_results();
+            self.changed += applied.affected();
+            self.biomes_changed += applied.biomes_affected();
+            if let Some(session) = state::sessions().get_mut(&self.player)
+                && session.id() == self.session_id
+            {
+                session
+                    .history_mut()
+                    .finish_replay(self.undo, rest, applied);
+            }
+        }
+        send(
+            server,
+            &self.player,
+            &format!(
+                "{} cancelled: {}.",
+                if self.undo { "Undo" } else { "Redo" },
+                changed_summary(self.changed, self.biomes_changed)
+            ),
+        );
+    }
+
     async fn advance(&mut self, server: &Server, budget: usize) -> bool {
         let direction = if self.undo {
             crate::commands::Direction::Undo
@@ -589,42 +773,82 @@ pub fn now() -> u64 {
     TICK.load(Ordering::Relaxed)
 }
 
-/// Advances the oldest queued edit by one tick's budget.
+/// Works through the queue for one tick.
 ///
 /// Registered as a one-tick repeating task. It runs whether or not anything is
 /// queued, so the idle path is a lock and an emptiness check; stopping and
 /// restarting the task would mean racing the scheduler to notice a new edit
 /// arriving in between, which is more machinery than the check it saves.
 pub async fn tick(server: Server) {
+    let now = TICK.fetch_add(1, Ordering::Relaxed) + 1;
     if ADVANCING.swap(true, Ordering::Acquire) {
         return;
     }
     let _guard = TickGuard;
-    TICK.fetch_add(1, Ordering::Relaxed);
+    if lock().is_empty() {
+        return;
+    }
     let settings = state::config();
-    // Taken out rather than held, because writing a block is a host call.
-    let mut pending = {
-        let mut queue = lock();
-        if queue.is_empty() {
+    if !now.is_multiple_of(settings.run_every_ticks) {
+        return;
+    }
+    let deadline = settings
+        .max_tick_millis
+        .map(|millis| (Instant::now(), Duration::from_millis(millis)));
+    let mut budget = TickBudget::new();
+    loop {
+        // Taken out rather than held, because writing a block is a host call.
+        let (mut entry, cancelled) = {
+            let mut queue = lock();
+            let Some(entry) = queue.take() else { return };
+            let cancelled = queue.is_cancelled(&entry);
+            (entry, cancelled)
+        };
+        if cancelled {
+            stop(&server, entry.job);
+            lock().finish();
+            continue;
+        }
+        let rate = settings.rate(entry.job.kind());
+        let slice = budget.slice(rate);
+        if slice == 0 {
+            lock().put_back(entry);
             return;
         }
-        queue.remove(0)
-    };
-    let finished = match &mut pending {
-        Queued::Edit(edit) => {
-            if !session_exists(&edit.player, edit.session_id) {
-                true
-            } else if let Some((changes, limited)) = edit.advance(settings.blocks_per_tick).await {
-                // Finish consumes the job below.
-                if let Queued::Edit(edit) = pending {
-                    edit.finish(&server, changes, limited);
-                }
-                return;
+        let player = entry.player.clone();
+        let finished = advance(&server, &mut entry, slice).await;
+        budget.spend(slice, rate);
+        {
+            let mut queue = lock();
+            if finished {
+                queue.finish();
             } else {
-                false
+                queue.put_back(entry);
+            }
+            if settings.fair_queue {
+                queue.rotate(&player);
             }
         }
-        Queued::Replay(replay) => replay.advance(&server, settings.blocks_per_tick).await,
+        if deadline.is_some_and(|(started, most)| started.elapsed() >= most) {
+            return;
+        }
+    }
+}
+
+/// Advances one job by `slice` blocks, and says whether it is over.
+async fn advance(server: &Server, entry: &mut Entry<Queued>, slice: usize) -> bool {
+    match &mut entry.job {
+        Queued::Edit(edit) => {
+            if !session_exists(&edit.player, edit.session_id) {
+                return true;
+            }
+            let Some((changes, ending)) = edit.advance(slice).await else {
+                return false;
+            };
+            edit.finish(server, changes, ending);
+            true
+        }
+        Queued::Replay(replay) => replay.advance(server, slice).await,
         Queued::Clear { player, session_id } => {
             let cleared = {
                 let mut sessions = state::sessions();
@@ -638,13 +862,28 @@ pub async fn tick(server: Server) {
                 }
             };
             if cleared {
-                send(&server, player, "History cleared.");
+                send(server, player, "History cleared.");
             }
             true
         }
-    };
-    if !finished {
-        lock().insert(0, pending);
+    }
+}
+
+/// Ends a cancelled job, keeping what it already changed undoable.
+fn stop(server: &Server, job: Queued) {
+    match job {
+        Queued::Edit(mut edit) => {
+            let changes = edit.work.take_changes();
+            // An edit that never started has nothing to say; `//cancel` already
+            // reported how many there were.
+            if !changes.is_empty() {
+                edit.finish(server, changes, Ending::Cancelled);
+            }
+        }
+        Queued::Replay(replay) if replay.active.is_some() || replay.completed > 0 => {
+            replay.cancel(server);
+        }
+        Queued::Replay(_) | Queued::Clear { .. } => {}
     }
 }
 
@@ -678,7 +917,7 @@ pub fn queued() -> usize {
 /// A panic inside a command handler poisons the lock and every later edit would then
 /// fail. Recovering the data is better than refusing every edit for the rest of the
 /// process's life.
-fn lock() -> MutexGuard<'static, Vec<Queued>> {
+fn lock() -> MutexGuard<'static, Queue<Queued>> {
     QUEUE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -719,6 +958,24 @@ mod tests {
         let empty = ChangeSet::new();
         assert!(empty.is_empty());
         assert_eq!(empty.affected(), 0);
+    }
+
+    /// A queue limit counts the whole command, and one that is larger than the limit on
+    /// its own still runs when nothing else is waiting, or `//move` could never run.
+    #[test]
+    fn the_queue_limits_count_every_part_of_a_command() {
+        let settings = Config {
+            max_queued_edits: Some(4),
+            max_queued_edits_per_player: Some(2),
+            ..Config::default()
+        };
+        assert!(room(&settings, 0, 0, 2).is_ok());
+        assert!(room(&settings, 1, 1, 1).is_ok());
+        assert!(room(&settings, 1, 1, 2).is_err());
+        assert!(room(&settings, 0, 3, 1).is_ok());
+        assert!(room(&settings, 0, 4, 1).is_err());
+        assert!(room(&settings, 0, 0, 5).is_ok());
+        assert!(room(&Config::default(), 1000, 1000, 2).is_ok());
     }
 
     /// Java guards `//set`'s own print with `if (affected != 0)`

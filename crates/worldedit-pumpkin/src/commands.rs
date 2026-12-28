@@ -446,7 +446,7 @@ fn mask_for(player: &str, own: Option<Mask>) -> Option<Mask> {
 ///
 /// `//limit 0` is an explicit "zero" and must not fall back to the configured
 /// one, which is why the session stores `Option<i64>` rather than `Option<usize>`.
-fn limit_for(player: &str) -> Option<usize> {
+pub(crate) fn limit_for(player: &str) -> Option<usize> {
     match state::sessions().get(player).and_then(Session::limit) {
         Some(explicit) => usize::try_from(explicit).ok().filter(|n| *n > 0),
 
@@ -506,6 +506,8 @@ fn queue(
     let player = sender.get_name();
 
     let pattern = pattern_of(pattern, extent.registry())?;
+
+    jobs::check_room(&player, 1)?;
 
     jobs::enqueue_edit_saying(
         &player,
@@ -962,6 +964,8 @@ impl Sub for Naturalize {
 
         let player = sender.get_name();
 
+        jobs::check_room(&player, by_pattern.len())?;
+
         let mut changed = 0;
 
         for (fill, positions) in by_pattern {
@@ -1278,6 +1282,28 @@ impl Sub for Pos2 {
         select(sender, None, Some(position))
     }
 }
+/// `//hpos1` and `//hpos2`, which select the block in the player's line of sight.
+struct LookPos<const FIRST: bool>;
+impl<const FIRST: bool> Sub for LookPos<FIRST> {
+    fn node() -> &'static str {
+        nodes::SELECTION
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+        let player = sender
+            .as_player()
+            .ok_or_else(|| player_only().to_string())?;
+        let target = player
+            .ray_trace_block(BIOME_TRACE_REACH, false)
+            .ok_or_else(|| "No block in sight!".to_string())?;
+        let position = crate::world::from_wit(target.pos);
+        if FIRST {
+            select(sender, Some(position), None)
+        } else {
+            select(sender, None, Some(position))
+        }
+    }
+}
 /// `//sel [selector]`
 ///
 /// Only the cuboid is selectable, which is what `//pos1` and `//pos2` already give, so
@@ -1393,6 +1419,82 @@ impl<const OUTSET: bool> Sub for Resize<OUTSET> {
             apply_selection(sender, resized, "Region inset.")
         }
     }
+}
+/// `//expand <amount> [reverse amount] [direction]`
+struct Expand;
+impl Sub for Expand {
+    fn node() -> &'static str {
+        nodes::SELECTION
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        let amount = integer(args, "amount")?;
+        // One word that is either the reverse amount or the direction, because the two
+        // cannot be siblings in the tree without being ambiguous.
+        let next = optional_word(args, "reverse|direction")?;
+        let (reverse, word) = match next.as_deref().map(str::parse::<i32>) {
+            Some(Ok(reverse)) => (reverse, optional_word(args, "direction")?),
+            _ => (0, next),
+        };
+        let word = word.unwrap_or_else(|| "me".to_string());
+        let direction =
+            parse_direction(&word, yaw_of(sender)).ok_or_else(|| direction_error(&word))?;
+        let region = selection(sender)?;
+        let expanded = expand(region, direction, amount, reverse)
+            .ok_or_else(|| "The selection cannot be expanded that way.".to_string())?;
+        apply_selection(sender, expanded, expand_caption(region, expanded))
+    }
+}
+/// `//expand vert`
+struct ExpandVert;
+impl Sub for ExpandVert {
+    fn node() -> &'static str {
+        nodes::SELECTION
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+        let bounds = here(sender)?.bounds();
+        let region = selection(sender)?;
+        let (low, high) = (region.minimum(), region.maximum());
+        let expanded = CuboidRegion::new(
+            BlockPos::new(low.x, bounds.min_y, low.z),
+            BlockPos::new(high.x, bounds.max_y, high.z),
+        );
+        apply_selection(sender, expanded, expand_caption(region, expanded))
+    }
+}
+/// A cuboid grown by `amount` towards `direction` and by `reverse` away from it.
+///
+/// `None` when negative amounts would turn it inside out, or a corner would leave the
+/// coordinate range.
+fn expand(
+    region: CuboidRegion,
+    direction: (i32, i32, i32),
+    amount: i32,
+    reverse: i32,
+) -> Option<CuboidRegion> {
+    let axis = |low: i32, high: i32, sign: i32| {
+        let (down, up) = match sign {
+            0 => (0, 0),
+            1.. => (reverse, amount),
+            _ => (amount, reverse),
+        };
+        let (low, high) = (low.checked_sub(down)?, high.checked_add(up)?);
+        (low <= high).then_some((low, high))
+    };
+    let (low, high) = (region.minimum(), region.maximum());
+    let x = axis(low.x, high.x, direction.0)?;
+    let y = axis(low.y, high.y, direction.1)?;
+    let z = axis(low.z, high.z, direction.2)?;
+    Some(CuboidRegion::new(
+        BlockPos::new(x.0, y.0, z.0),
+        BlockPos::new(x.1, y.1, z.1),
+    ))
+}
+/// `worldedit.expand.expanded`, with the number of blocks the selection gained.
+fn expand_caption(before: CuboidRegion, after: CuboidRegion) -> String {
+    let volume = |region: CuboidRegion| region.dimensions().volume() as i128;
+    format!("Region expanded {} blocks.", volume(after) - volume(before))
 }
 /// `//contract <amount> [direction]`
 struct Contract;
@@ -2232,6 +2334,8 @@ impl<const BIOMES: bool> Sub for Paste<BIOMES> {
 
         let count = steps.len();
 
+        jobs::check_room(&player, 1)?;
+
         jobs::enqueue_paste_with_biomes(
             &player,
             extent,
@@ -2445,6 +2549,73 @@ impl Sub for ClearHistory {
         jobs::enqueue_clear_history(&sender.get_name());
 
         Ok("History clearing queued.".to_string())
+    }
+}
+/// `//cancel [player]`
+struct Cancel;
+impl Sub for Cancel {
+    fn node() -> &'static str {
+        nodes::HISTORY
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        let own = sender.get_name();
+        let player = optional_word(args, "player")?.unwrap_or_else(|| own.clone());
+        if player != own {
+            require(sender, nodes::ADMIN).await?;
+        }
+        Ok(match jobs::cancel(&player) {
+            0 => "There is nothing to cancel.".to_string(),
+            1 => "Cancelled 1 queued edit.".to_string(),
+            count => format!("Cancelled {count} queued edits."),
+        })
+    }
+}
+/// `/worldedit queue`
+struct ShowQueue;
+impl Sub for ShowQueue {
+    fn node() -> &'static str {
+        nodes::USE
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+        let everyone = sender.has_permission(nodes::ADMIN.to_owned()).await;
+        Ok(jobs::describe(&sender.get_name(), everyone))
+    }
+}
+/// `/worldedit reload`
+struct Reload;
+impl Sub for Reload {
+    fn node() -> &'static str {
+        nodes::ADMIN
+    }
+
+    async fn run(_sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+        let (config, problems) = crate::config::Config::load(&state::data_folder());
+        if !problems.is_empty() {
+            return Err(format!(
+                "config.yml was not reloaded: {}",
+                problems.join("; ")
+            ));
+        }
+        state::state()
+            .ok_or_else(|| "WorldEdit has not finished loading.".to_string())?
+            .set_config(config);
+        Ok("Reloaded config.yml. Running edits use the new settings.".to_string())
+    }
+}
+/// `/worldedit version`
+struct Version;
+impl Sub for Version {
+    fn node() -> &'static str {
+        nodes::USE
+    }
+
+    async fn run(_sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+        Ok(format!(
+            "WorldEdit for Pumpkin {}, written in Rust by Rennex.",
+            env!("CARGO_PKG_VERSION")
+        ))
     }
 } // ## Settings and information 
 /// `//gmask [mask]`
@@ -2763,6 +2934,8 @@ fn schem_load(sender: &CommandSender, args: &ConsumedArgs, paste_now: bool) -> S
 
     let steps = holder.clipboard().paste_steps(holder.transform(), shift);
 
+    jobs::check_room(&player, 1)?;
+
     jobs::enqueue_paste(
         &player,
         extent,
@@ -3071,6 +3244,8 @@ impl<const BIOMES: bool> Sub for Move<BIOMES> {
 
         let leave_pattern = pattern_of(&leave, extent.registry())?;
 
+        jobs::check_room(&player, 2)?;
+
         // The hole is filled as its own edit rather than as part of the copy, because a
 
         // copy carries one pattern per block and a hole is a different one.
@@ -3205,6 +3380,8 @@ impl<const BIOMES: bool> Sub for Stack<BIOMES> {
         }
 
         let blocks = steps.len();
+
+        jobs::check_room(&player, 1)?;
 
         let biomes = if BIOMES {
             worldedit_core::relocate::biome_pairs(&extent, &pairs)
@@ -3784,6 +3961,7 @@ impl<const AT_POSITION: bool> Sub for SetBiome<AT_POSITION> {
         };
         let extent = here(sender)?;
         let player = sender.get_name();
+        jobs::check_room(&player, 1)?;
         let mask = mask_for(&player, None);
         // With no mask every block in a cell is accepted, so one position per cell
         // says the same thing for a 64th of the world reads. The job reports the
@@ -3848,6 +4026,28 @@ fn pos1_node<T: Attach>(top: T) -> T {
 fn pos2_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Pos2>())
         .then(CommandNode::argument("position", block_pos()).execute(sub::<Pos2>()))
+}
+/// `//hpos1` and `//hpos2`
+fn look_pos_node<const FIRST: bool, T: Attach>(top: T) -> T {
+    top.execute(sub::<LookPos<FIRST>>())
+}
+/// `//expand <amount> [reverse amount] [direction]` and `//expand vert`
+fn expand_node<T: Attach>(top: T) -> T {
+    let direction = CommandNode::argument("direction", single_word()).execute(sub::<Expand>());
+    let next = CommandNode::argument("reverse|direction", single_word())
+        .execute(sub::<Expand>())
+        .then(direction);
+    top.then(CommandNode::literal("vert").execute(sub::<ExpandVert>()))
+        .then(
+            CommandNode::argument("amount", integer_type())
+                .execute(sub::<Expand>())
+                .then(next),
+        )
+}
+/// `//cancel [player]`
+fn cancel_node<T: Attach>(top: T) -> T {
+    top.execute(sub::<Cancel>())
+        .then(CommandNode::argument("player", single_word()).execute(sub::<Cancel>()))
 }
 /// `//sel [selector]`
 fn sel_node<T: Attach>(top: T) -> T {
@@ -4458,6 +4658,30 @@ const SPECS: &[Spec] = &[
         short: pos2_node::<Command>,
     },
     Spec {
+        names: &["//hpos1"],
+        bare: "hpos1",
+        description: "Set the first point to the block you are looking at",
+        node: nodes::SELECTION,
+        build: look_pos_node::<true, CommandNode>,
+        short: look_pos_node::<true, Command>,
+    },
+    Spec {
+        names: &["//hpos2"],
+        bare: "hpos2",
+        description: "Set the second point to the block you are looking at",
+        node: nodes::SELECTION,
+        build: look_pos_node::<false, CommandNode>,
+        short: look_pos_node::<false, Command>,
+    },
+    Spec {
+        names: &["//expand"],
+        bare: "expand",
+        description: "Grow the selection along a direction, or to full height with vert",
+        node: nodes::SELECTION,
+        build: expand_node::<CommandNode>,
+        short: expand_node::<Command>,
+    },
+    Spec {
         names: &["//sel"],
         bare: "sel",
         description: "Show or clear the selection",
@@ -4690,6 +4914,14 @@ const SPECS: &[Spec] = &[
         short: clear_history_node::<Command>,
     },
     Spec {
+        names: &["//cancel"],
+        bare: "cancel",
+        description: "Cancel your queued and running edits",
+        node: nodes::HISTORY,
+        build: cancel_node::<CommandNode>,
+        short: cancel_node::<Command>,
+    },
+    Spec {
         names: &["//gmask"],
         bare: "gmask",
         description: "Set the mask every edit runs under",
@@ -4896,11 +5128,16 @@ pub fn all() -> Vec<Root> {
             .iter()
             .map(|name| name.to_string())
             .collect::<Vec<_>>(),
-        "Selection, edit, clipboard and history commands, ported from FastAsyncWorldEdit",
+        "Selection, edit, clipboard and history commands, modeled on FastAsyncWorldEdit",
     );
     for spec in SPECS {
         long = long.then((spec.build)(CommandNode::literal(spec.bare)));
     }
+    // Only under `/worldedit`: a root of its own would take `/reload` from the server.
+    long = long
+        .then(CommandNode::literal("queue").execute(sub::<ShowQueue>()))
+        .then(CommandNode::literal("reload").execute(sub::<Reload>()))
+        .then(CommandNode::literal("version").execute(sub::<Version>()));
     roots.push(Root {
         node: nodes::USE,
         command: long,
@@ -4948,6 +5185,26 @@ mod tests {
                 Err("Invalid page number".to_string())
             );
         }
+    }
+
+    #[test]
+    fn expand_grows_towards_the_direction_and_away_from_it() {
+        let start = region([0, 0, 0], [4, 4, 4]);
+        let ends = |region: CuboidRegion| (region.minimum(), region.maximum());
+        assert_eq!(
+            ends(expand(start, (0, 1, 0), 5, 2).unwrap()),
+            (BlockPos::new(0, -2, 0), BlockPos::new(4, 9, 4))
+        );
+        assert_eq!(
+            ends(expand(start, (-1, 0, 0), 3, 0).unwrap()),
+            (BlockPos::new(-3, 0, 0), BlockPos::new(4, 4, 4))
+        );
+        assert!(expand(start, (1, 0, 0), -6, 0).is_none());
+        assert!(expand(start, (1, 0, 0), i32::MAX, 0).is_none());
+        assert_eq!(
+            expand_caption(start, expand(start, (0, 1, 0), 1, 0).unwrap()),
+            "Region expanded 25 blocks."
+        );
     }
 
     #[test]
@@ -5096,7 +5353,8 @@ mod tests {
         for (node, _) in nodes::ALL.iter() {
             // `/worldedit` is gated on USE, so it is checked even though no subcommand
             // inside it asks for it; every other node has to be reachable from a tree.
-            if *node == nodes::USE {
+            // ADMIN is checked by commands that have no `//name` spelling.
+            if *node == nodes::USE || *node == nodes::ADMIN {
                 continue;
             }
             assert!(

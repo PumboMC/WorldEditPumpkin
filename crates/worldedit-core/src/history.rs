@@ -151,6 +151,12 @@ impl ChangeSet {
         self.biomes.len()
     }
 
+    /// How many blocks and biome cells are recorded, which is what a set costs to keep.
+    #[must_use]
+    pub fn recorded(&self) -> usize {
+        self.changes.len() + self.biomes.len()
+    }
+
     /// Whether the edit changed nothing, neither a block nor a biome.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -203,6 +209,25 @@ pub struct History {
     undo: VecDeque<ChangeSet>,
     redo: VecDeque<ChangeSet>,
     max_sets: usize,
+    /// The most changes one stack may hold, or `None` for no limit.
+    max_changes: Option<usize>,
+}
+
+/// Drops the oldest entries until the stack fits both limits.
+///
+/// The newest entry always survives the change limit: an edit larger than the whole
+/// limit must still be undoable once.
+fn trim(stack: &mut VecDeque<ChangeSet>, max_sets: usize, max_changes: Option<usize>) {
+    while stack.len() > max_sets {
+        stack.pop_front();
+    }
+    let Some(max_changes) = max_changes else {
+        return;
+    };
+    let mut held: usize = stack.iter().map(ChangeSet::recorded).sum();
+    while held > max_changes && stack.len() > 1 {
+        held -= stack.pop_front().map_or(0, |set| set.recorded());
+    }
 }
 
 impl History {
@@ -213,7 +238,16 @@ impl History {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             max_sets,
+            max_changes: None,
         }
+    }
+
+    /// Changes both limits, dropping the oldest edits that no longer fit.
+    pub fn set_limits(&mut self, max_sets: usize, max_changes: Option<usize>) {
+        self.max_sets = max_sets;
+        self.max_changes = max_changes;
+        trim(&mut self.undo, max_sets, max_changes);
+        trim(&mut self.redo, max_sets, max_changes);
     }
 
     /// Records a finished edit and discards any redo that a new edit invalidates.
@@ -225,9 +259,7 @@ impl History {
         }
         self.redo.clear();
         self.undo.push_back(change_set);
-        while self.undo.len() > self.max_sets {
-            self.undo.pop_front();
-        }
+        trim(&mut self.undo, self.max_sets, self.max_changes);
     }
 
     /// Takes the most recent edit off the undo stack and puts it on the redo
@@ -267,9 +299,7 @@ impl History {
         }
         if !applied.is_empty() {
             destination.push_back(applied);
-            while destination.len() > self.max_sets {
-                destination.pop_front();
-            }
+            trim(destination, self.max_sets, self.max_changes);
         }
     }
 
@@ -308,6 +338,28 @@ mod tests {
 
     fn set(change_set: &mut ChangeSet, pos: BlockPos, original: u16, replacement: u16) -> bool {
         change_set.push(pos, BlockValue::new(original), BlockValue::new(replacement))
+    }
+
+    /// The block limit drops the oldest edits, but never the only one left.
+    #[test]
+    fn the_block_limit_keeps_the_latest_edit() {
+        let edit = |blocks: i32| {
+            let mut changes = ChangeSet::new();
+            for x in 0..blocks {
+                set(&mut changes, BlockPos::new(x, 0, 0), 1, 5);
+            }
+            changes
+        };
+        let mut history = History::new(15);
+        history.remember(edit(3));
+        history.remember(edit(3));
+        history.set_limits(15, Some(5));
+        assert_eq!(history.undo_depth(), 1);
+        history.remember(edit(2));
+        assert_eq!(history.undo_depth(), 2);
+        history.remember(edit(50));
+        assert_eq!(history.undo_depth(), 1);
+        assert_eq!(history.peek_undo().map(ChangeSet::affected), Some(50));
     }
 
     #[test]

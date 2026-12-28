@@ -107,6 +107,23 @@ impl HistoryReplay {
         }
     }
 
+    /// Gives up on what is left, so that [`into_results`](Self::into_results) hands it
+    /// back with the refused changes and it can still be replayed later.
+    pub fn stop(&mut self) {
+        for change in self.pending.by_ref() {
+            self.refused.push_change(change);
+        }
+        for change in self.pending_biomes.by_ref() {
+            self.refused.push_biome_change(change);
+        }
+    }
+
+    /// How many blocks and biome cells were written so far.
+    #[must_use]
+    pub fn applied(&self) -> usize {
+        self.applied.recorded()
+    }
+
     /// Return changes that could not be applied and the inverse of successful writes.
     pub fn into_results(self) -> (ChangeSet, ChangeSet) {
         (self.refused, self.applied)
@@ -629,6 +646,68 @@ mod tests {
     };
 
     const AIR: u16 = 9;
+
+    /// Container inventories and sign text live in the block entity, so an overwritten
+    /// chest has to come back with exactly the data it had, and a redo has to clear it.
+    #[test]
+    fn block_entity_data_survives_undo_redo_and_undo_again() {
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(2, 0, 0));
+            let mut world = World::air(region);
+            let chest = BlockValue::with_entity(5, vec![10, 0, 0, 1, 2, 3, 0].into());
+            let sign = BlockValue::with_entity(6, vec![10, 0, 0, 7, 8, 9, 0].into());
+            world.set_block(BlockPos::new(0, 0, 0), &chest);
+            world.set_block(BlockPos::new(1, 0, 0), &sign);
+            let before = world.blocks.clone();
+
+            let steps = (0..3).map(|x| (BlockPos::new(x, 0, 0), BlockValue::new(1)));
+            let edit = PasteJob::new(Box::new(steps)).run(&mut world).await;
+            assert!(
+                world
+                    .blocks
+                    .iter()
+                    .all(|block| *block == BlockValue::new(1))
+            );
+
+            let mut undo = HistoryReplay::new(edit, true);
+            undo.step(&mut world, 100).await;
+            assert_eq!(world.blocks, before);
+
+            let mut redo = HistoryReplay::new(undo.into_results().1, false);
+            redo.step(&mut world, 100).await;
+            assert!(
+                world
+                    .blocks
+                    .iter()
+                    .all(|block| *block == BlockValue::new(1))
+            );
+
+            let mut again = HistoryReplay::new(redo.into_results().1, true);
+            again.step(&mut world, 100).await;
+            assert_eq!(world.blocks, before);
+        });
+    }
+
+    /// A cancelled undo is split in two, and undoing the rest finishes the job.
+    #[test]
+    fn a_stopped_replay_hands_back_what_it_did_not_reach() {
+        complete_edit(async {
+            let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(3, 0, 0));
+            let mut world = World::air(region);
+            let steps = (0..4).map(|x| (BlockPos::new(x, 0, 0), BlockValue::new(1)));
+            let edit = PasteJob::new(Box::new(steps)).run(&mut world).await;
+
+            let mut undo = HistoryReplay::new(edit, true);
+            assert_eq!(undo.step(&mut world, 1).await, StopReason::Budget);
+            undo.stop();
+            let (rest, applied) = undo.into_results();
+            assert_eq!((rest.affected(), applied.affected()), (3, 1));
+
+            let mut undo = HistoryReplay::new(rest, true);
+            undo.step(&mut world, 100).await;
+            assert_eq!(world.blocks, vec![BlockValue::new(AIR); 4]);
+        });
+    }
 
     #[test]
     fn history_replay_preserves_world_and_retries_only_refused_writes() {

@@ -2,6 +2,8 @@
 
 use pumpkin_plugin_api::{Context, permissions};
 
+use crate::queue::Kind;
+
 /// The settings that change behaviour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -18,7 +20,27 @@ pub struct Config {
     /// FAWE spreads an edit over time rather than blocking the server tick. A Wasm
     /// guest cannot reach Pumpkin's worker threads, so the same idea is expressed
     /// as a per-tick budget driven by the plugin scheduler.
+    ///
+    /// Shared by everything running that tick. The three speeds below default to it.
     pub blocks_per_tick: usize,
+    /// Blocks per tick for pastes, stacks and the second half of a move.
+    pub paste_blocks_per_tick: Option<usize>,
+    /// Blocks per tick for undo and redo.
+    pub history_blocks_per_tick: Option<usize>,
+    /// Positions per tick for `//setbiome`.
+    pub biome_blocks_per_tick: Option<usize>,
+    /// How long the queue may work in one tick before it waits for the next.
+    pub max_tick_millis: Option<u64>,
+    /// How many server ticks pass between two turns of the queue.
+    pub run_every_ticks: u64,
+    /// Whether players take turns, rather than the oldest edit running to its end.
+    pub fair_queue: bool,
+    /// How many edits may be queued on the whole server.
+    pub max_queued_edits: Option<usize>,
+    /// How many edits one player may have queued.
+    pub max_queued_edits_per_player: Option<usize>,
+    /// How many changed blocks one player's undo history may hold.
+    pub history_block_limit: Option<usize>,
 }
 
 impl Default for Config {
@@ -27,8 +49,31 @@ impl Default for Config {
             history_size: 15,
             block_limit: Some(0),
             blocks_per_tick: 10_000,
+            paste_blocks_per_tick: None,
+            history_blocks_per_tick: None,
+            biome_blocks_per_tick: None,
+            max_tick_millis: None,
+            run_every_ticks: 1,
+            fair_queue: true,
+            max_queued_edits: None,
+            max_queued_edits_per_player: None,
+            history_block_limit: None,
         }
     }
+}
+
+/// Reads a setting where 0 means "not set".
+///
+/// Leaves `target` alone and returns what is wrong when the value is not a number.
+fn optional<T: std::str::FromStr + PartialEq + Default>(
+    value: &str,
+    target: &mut Option<T>,
+) -> Option<String> {
+    let Ok(number) = value.parse::<T>() else {
+        return Some(format!("'{value}' is not a number"));
+    };
+    *target = (number != T::default()).then_some(number);
+    None
 }
 
 impl Config {
@@ -59,7 +104,44 @@ impl Config {
             let key = key.trim();
             let value = value.trim();
 
+            let problem = match key {
+                "paste-blocks-per-tick" => optional(value, &mut config.paste_blocks_per_tick),
+                "history-blocks-per-tick" => optional(value, &mut config.history_blocks_per_tick),
+                "biome-blocks-per-tick" => optional(value, &mut config.biome_blocks_per_tick),
+                "max-tick-millis" => optional(value, &mut config.max_tick_millis),
+                "max-queued-edits" => optional(value, &mut config.max_queued_edits),
+                "max-queued-edits-per-player" => {
+                    optional(value, &mut config.max_queued_edits_per_player)
+                }
+                "history-block-limit" => optional(value, &mut config.history_block_limit),
+                _ => None,
+            };
+            if let Some(problem) = problem {
+                problems.push(format!("line {}: {problem}", number + 1));
+            }
+
             match key {
+                "paste-blocks-per-tick"
+                | "history-blocks-per-tick"
+                | "biome-blocks-per-tick"
+                | "max-tick-millis"
+                | "max-queued-edits"
+                | "max-queued-edits-per-player"
+                | "history-block-limit" => {}
+                "run-every-ticks" => match value.parse() {
+                    Ok(ticks) if ticks > 0 => config.run_every_ticks = ticks,
+                    _ => problems.push(format!(
+                        "line {}: '{value}' is not a positive number of ticks",
+                        number + 1
+                    )),
+                },
+                "fair-queue" => match value.parse() {
+                    Ok(fair) => config.fair_queue = fair,
+                    Err(_) => problems.push(format!(
+                        "line {}: '{value}' is not true or false",
+                        number + 1
+                    )),
+                },
                 "history-size" => match value.parse() {
                     Ok(size) => config.history_size = size,
                     Err(_) => {
@@ -99,6 +181,18 @@ impl Config {
         }
     }
 
+    /// The blocks per tick for one kind of work.
+    #[must_use]
+    pub fn rate(&self, kind: Kind) -> usize {
+        match kind {
+            Kind::Edit => None,
+            Kind::Paste => self.paste_blocks_per_tick,
+            Kind::Biome => self.biome_blocks_per_tick,
+            Kind::History => self.history_blocks_per_tick,
+        }
+        .unwrap_or(self.blocks_per_tick)
+    }
+
     /// The default config file, written on first run.
     #[must_use]
     pub fn template() -> &'static str {
@@ -109,12 +203,37 @@ impl Config {
 # fills a world twice loses the first fill rather than losing undo entirely.
 history-size: 15
 
+# The most changed blocks one player's undo history may hold, to cap memory use.
+# The latest edit is always kept. 0 means no limit.
+history-block-limit: 0
+
 # The most blocks one command may change. 0 means no limit.
 block-limit: 0
 
-# How many blocks one command may change per server tick. Lower this if edits
+# How many blocks the queue works through per server tick. Lower this if edits
 # make the server stutter; raise it to finish a large selection sooner.
 blocks-per-tick: 10000
+
+# Separate speeds for pastes, undo/redo and biome changes. 0 uses blocks-per-tick.
+paste-blocks-per-tick: 0
+history-blocks-per-tick: 0
+biome-blocks-per-tick: 0
+
+# Stop for this tick once this many milliseconds are used, even if blocks are left
+# in the budget. 0 means no time limit.
+max-tick-millis: 0
+
+# Work on every Nth server tick. 2 halves the load and the speed.
+run-every-ticks: 1
+
+# true: players with queued edits take turns within each tick.
+# false: the oldest edit runs to its end before the next one starts.
+fair-queue: true
+
+# How many edits may wait at once, on the whole server and per player. New edits
+# are refused above this. Undo and redo are always accepted. 0 means no limit.
+max-queued-edits: 0
+max-queued-edits-per-player: 0
 "
     }
 }
@@ -227,6 +346,45 @@ mod tests {
             .block_limit(),
             Some(1000)
         );
+    }
+
+    /// Every queue setting is read, and zero leaves the optional ones unset.
+    #[test]
+    fn the_queue_settings_are_read() {
+        let folder = std::env::temp_dir().join("worldedit-config-queue");
+        std::fs::create_dir_all(&folder).expect("a temp folder");
+        std::fs::write(
+            folder.join("config.yml"),
+            "blocks-per-tick: 5000\npaste-blocks-per-tick: 2000\n\
+             history-blocks-per-tick: 0\nbiome-blocks-per-tick: 300\n\
+             max-tick-millis: 20\nrun-every-ticks: 2\nfair-queue: false\n\
+             max-queued-edits: 50\nmax-queued-edits-per-player: 5\n\
+             history-block-limit: 1000000\n",
+        )
+        .expect("a config");
+
+        let (config, problems) = Config::load(folder.to_str().expect("a utf-8 path"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(config.rate(Kind::Edit), 5000);
+        assert_eq!(config.rate(Kind::Paste), 2000);
+        assert_eq!(config.rate(Kind::History), 5000);
+        assert_eq!(config.rate(Kind::Biome), 300);
+        assert_eq!(config.max_tick_millis, Some(20));
+        assert_eq!(config.run_every_ticks, 2);
+        assert!(!config.fair_queue);
+        assert_eq!(config.max_queued_edits, Some(50));
+        assert_eq!(config.max_queued_edits_per_player, Some(5));
+        assert_eq!(config.history_block_limit, Some(1_000_000));
+
+        std::fs::write(
+            folder.join("config.yml"),
+            "run-every-ticks: 0\nfair-queue: maybe\nmax-tick-millis: -1\n",
+        )
+        .expect("a config");
+        let (config, problems) = Config::load(folder.to_str().expect("a utf-8 path"));
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(config, Config::default());
+        std::fs::remove_dir_all(&folder).ok();
     }
 
     /// The shipped template has to parse back to the defaults, or the file the

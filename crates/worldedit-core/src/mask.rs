@@ -31,7 +31,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    block::{BlockResolver, BlockValue},
+    block::{BlockResolver, BlockValue, has_properties},
     extent::Extent,
     math::BlockPos,
     region::Region,
@@ -44,6 +44,8 @@ pub enum BlockRef {
     Type(String),
     /// Exactly this block state.
     State(u16),
+    /// Any state of the named block type that has these properties.
+    Partial(String, Vec<(String, String)>),
 }
 
 /// The axis masks latch onto.
@@ -358,6 +360,13 @@ fn matches_block(reference: &BlockRef, resolver: &dyn BlockResolver, block: &Blo
         BlockRef::Type(name) => resolver
             .block_name(block.state)
             .is_some_and(|found| same_block_name(found, name)),
+        // The name first: it is cheap, and rules out nearly every block.
+        BlockRef::Partial(name, properties) => {
+            resolver
+                .block_name(block.state)
+                .is_some_and(|found| same_block_name(found, name))
+                && has_properties(resolver, block.state, properties)
+        }
     }
 }
 
@@ -861,8 +870,8 @@ fn block_mask(token: &str, resolver: &dyn BlockResolver) -> Result<Mask, MaskErr
     if text.trim().is_empty() {
         return Ok(Mask::AlwaysTrue);
     }
-    let blocks: Vec<BlockRef> = text
-        .split(',')
+    let blocks: Vec<BlockRef> = split_blocks(text)
+        .into_iter()
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .map(|part| parse_block_ref(part, resolver))
@@ -877,6 +886,20 @@ fn block_mask(token: &str, resolver: &dyn BlockResolver) -> Result<Mask, MaskErr
                 .collect(),
         ),
     })
+}
+
+/// Splits a block list on the commas that are not inside a property list.
+fn split_blocks(text: &str) -> Vec<&str> {
+    let mut depth = 0usize;
+    text.split(|character| {
+        match character {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        character == ',' && depth == 0
+    })
+    .collect()
 }
 
 /// Parses one `stone` or `oak_log[axis=x]`.
@@ -898,13 +921,23 @@ fn parse_block_ref(part: &str, resolver: &dyn BlockResolver) -> Result<BlockRef,
     }
 
     let parsed = split_properties(properties);
-    match resolver.resolve(name, &parsed) {
+    let resolved = resolver
+        .resolve(name, &parsed)
+        .filter(|state| has_properties(resolver, *state, &parsed));
+    match resolved {
         // Any state of the type: matched by name, because a bare block name is
         // about the type rather than one state of it.
         Some(_) if parsed.is_empty() => Ok(BlockRef::Type(
             name.strip_prefix("minecraft:").unwrap_or(name).to_string(),
         )),
-        Some(state) => Ok(BlockRef::State(state)),
+        Some(state) => Ok(match resolver.info(state) {
+            // Properties that were left out are not part of the question.
+            Some(info) if info.properties.len() > parsed.len() => BlockRef::Partial(
+                name.strip_prefix("minecraft:").unwrap_or(name).to_string(),
+                parsed,
+            ),
+            _ => BlockRef::State(state),
+        }),
         None => Err(MaskError::UnknownBlock(part.to_string())),
     }
 }
@@ -1449,5 +1482,83 @@ mod tests {
     fn a_bracketed_block_list_is_read_as_a_union() {
         let stone = one_block(1);
         assert!(accepts(&ok("[stone,dirt]"), &stone, BlockPos::new(0, 0, 0)));
+    }
+
+    /// A server like Pumpkin: it ignores properties it does not know.
+    struct LenientStairs;
+
+    const FACINGS: [&str; 2] = ["north", "east"];
+    const HALVES: [&str; 2] = ["bottom", "top"];
+
+    impl BlockResolver for LenientStairs {
+        fn resolve(&self, name: &str, properties: &[(String, String)]) -> Option<u16> {
+            let index = |key: &str, values: [&str; 2]| {
+                properties
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .and_then(|(_, value)| values.iter().position(|known| known == value))
+                    .unwrap_or(0)
+            };
+            (name == "oak_stairs")
+                .then(|| 100 + (index("facing", FACINGS) * 2 + index("half", HALVES)) as u16)
+        }
+
+        fn info(&self, state: u16) -> Option<BlockStateInfo> {
+            let index = usize::from(state.checked_sub(100)?);
+            Some(BlockStateInfo {
+                name: "minecraft:oak_stairs".to_string(),
+                properties: vec![
+                    ("facing".to_string(), FACINGS[index / 2].to_string()),
+                    ("half".to_string(), HALVES[index % 2].to_string()),
+                ],
+            })
+        }
+
+        fn is_air(&self, state: u16) -> bool {
+            state == 0
+        }
+
+        fn is_solid(&self, _state: u16) -> bool {
+            true
+        }
+
+        fn is_liquid(&self, _state: u16) -> bool {
+            false
+        }
+
+        fn block_name(&self, state: u16) -> Option<&str> {
+            (state >= 100).then_some("minecraft:oak_stairs")
+        }
+    }
+
+    /// The states of the four stairs a one-block mask accepts.
+    fn accepted(text: &str) -> Vec<u16> {
+        let mask = parse(text, &LenientStairs, (0, 255)).expect("a mask");
+        let Mask::Blocks(blocks) = mask else {
+            panic!("{text} is one block");
+        };
+        (99..104)
+            .filter(|state| matches_block(&blocks[0], &LenientStairs, &BlockValue::new(*state)))
+            .collect()
+    }
+
+    #[test]
+    fn a_mask_matches_every_state_with_the_listed_properties() {
+        assert_eq!(accepted("oak_stairs"), [100, 101, 102, 103]);
+        assert_eq!(accepted("oak_stairs[facing=east]"), [102, 103]);
+        assert_eq!(accepted("oak_stairs[half=top]"), [101, 103]);
+        assert_eq!(accepted("oak_stairs[facing=east,half=top]"), [103]);
+    }
+
+    #[test]
+    fn a_property_the_block_does_not_have_is_an_error() {
+        for text in ["oak_stairs[facing=sideways]", "oak_stairs[axis=y]"] {
+            assert!(parse(text, &LenientStairs, (0, 255)).is_err(), "{text}");
+            assert!(
+                crate::pattern::parse(text, &LenientStairs).is_err(),
+                "{text}"
+            );
+        }
+        assert!(crate::pattern::parse("oak_stairs[facing=east]", &LenientStairs).is_ok());
     }
 }

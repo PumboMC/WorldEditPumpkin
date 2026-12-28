@@ -317,6 +317,7 @@ impl Session {
 #[derive(Default)]
 pub struct Sessions {
     players: HashMap<String, Session>,
+    history_limits: Option<(usize, Option<usize>)>,
 }
 
 impl Sessions {
@@ -326,9 +327,24 @@ impl Sessions {
         Self::default()
     }
 
+    /// Sets how much history every player keeps, now and in sessions still to come.
+    pub fn set_history_limits(&mut self, edits: usize, blocks: Option<usize>) {
+        self.history_limits = Some((edits, blocks));
+        for session in self.players.values_mut() {
+            session.history.set_limits(edits, blocks);
+        }
+    }
+
     /// The session for `player`, created on first use.
     pub fn entry(&mut self, player: &str) -> &mut Session {
-        self.players.entry(player.to_string()).or_default()
+        let limits = self.history_limits;
+        self.players.entry(player.to_string()).or_insert_with(|| {
+            let mut session = Session::default();
+            if let Some((edits, blocks)) = limits {
+                session.history.set_limits(edits, blocks);
+            }
+            session
+        })
     }
 
     /// The session for `player`, if it exists.
@@ -372,6 +388,28 @@ impl Sessions {
 mod tests {
     use super::*;
     use worldedit_core::transform::Transform;
+
+    /// `history-size` reaches players who are already here and those who join later.
+    #[test]
+    fn the_history_limits_apply_to_every_session() {
+        let fill = |session: &mut Session| {
+            for x in 0..3 {
+                let mut changes = worldedit_core::history::ChangeSet::new();
+                changes.push(
+                    BlockPos::new(x, 0, 0),
+                    worldedit_core::block::BlockValue::new(0),
+                    worldedit_core::block::BlockValue::new(1),
+                );
+                session.history_mut().remember(changes);
+            }
+            session.history().undo_depth()
+        };
+        let mut sessions = Sessions::new();
+        assert_eq!(fill(sessions.entry("early")), 3);
+        sessions.set_history_limits(2, None);
+        assert_eq!(sessions.entry("early").history().undo_depth(), 2);
+        assert_eq!(fill(sessions.entry("late")), 2);
+    }
 
     #[test]
     fn reconnect_cannot_inherit_the_previous_session_identity() {
