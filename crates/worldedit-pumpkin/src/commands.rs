@@ -23,10 +23,11 @@
 //!
 //! ## Where the permission checks live
 //!
-//! `context.register_command` attaches exactly one node to a whole tree, so
-//! [`nodes::USE`] gates `/worldedit` and every `//` root, and each subcommand checks
-//! its own category node ([`nodes::EDIT`], [`nodes::SHAPE`] and so on) inside its
-//! handler. Per-node permission is not an option: `command-node.require-with-handler-id`
+//! `context.register_command` attaches exactly one node to a whole tree: the
+//! `/worldedit` root is registered with [`nodes::USE`], while each `//` shorthand root
+//! is registered with its own category node ([`nodes::EDIT`], [`nodes::SHAPE`] and so
+//! on). Each subcommand checks that category node again inside its handler. Per-node
+//! permission is not an option: `command-node.require-with-handler-id`
 //! is a stub on this host that returns `Err("require_with_handler_id not implemented")`
 //! and traps the command.
 //!
@@ -37,12 +38,12 @@
 //! Brigadier cannot express `[pattern] [radius...]`; it can only express
 //! `[radius...] [pattern]`.
 //!
-//! The shape commands keep FAWE's order and give the pattern a `single-word`
-//! argument instead, registering one branch per arity so the dispatcher can pick the
-//! one that consumes the whole line. A `single-word` still accepts
-//! `oak_log[axis=y,waterlogged=false]` in full, so the only pattern it cannot take is
-//! one containing a space. Every other `//` command puts its greedy pattern last, or
-//! has no trailing arguments at all, so it stays greedy.
+//! The shape commands keep FAWE's order and give the pattern a `quotable` argument
+//! instead, registering one branch per arity so the dispatcher can pick the one that
+//! consumes the whole line. The host reads an unquoted `quotable` as
+//! `[0-9A-Za-z_.+-]` only, so a pattern or mask there that uses `:`, `#` or `[` has
+//! to be quoted, as in `//sphere "minecraft:oak_log[axis=y]" 5`. A pattern or mask
+//! that ends the command is greedy and takes any text unquoted.
 //!
 //! `//replace` is the one command that had to have its argument count changed to fit
 //! that: FAWE takes the mask `from` optionally and leaves it out of the common
@@ -56,11 +57,11 @@
 //! which would need three-axis rotation in the engine's transform.
 use crate::{
     arguments::{
-        Sender, block_pos, block_position, boolean, double, fail, flag, integer, integer_type,
-        number, optional_integer, optional_number, optional_word, quotable, require, single_word,
-        suggest_blocks, suggest_words, text, word,
+        Sender, block_pos, block_position, boolean, double, fail, flag, greedy, integer,
+        integer_type, number, optional_integer, optional_number, optional_word, quotable, require,
+        single_word, suggest_blocks, suggest_words, text, word,
     },
-    config::Config,
+    biomes::{self, Biomes},
     jobs::{self, Caption},
     nodes,
     session::Session,
@@ -69,15 +70,13 @@ use crate::{
 };
 use pumpkin_plugin_api::{
     Server, World as PumpkinWorld,
-    command::{
-        Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs,
-        StringType,
-    },
+    command::{Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs},
     commands::CommandHandler,
     text::TextComponent,
 };
 use std::marker::PhantomData;
 use worldedit_core::{
+    biome::{self, BiomeId},
     block::{BlockResolver, BlockValue},
     clipboard::ClipboardHolder,
     extent::{Extent, WritableExtent},
@@ -219,12 +218,12 @@ fn root(spec: &Spec, name: &str) -> Vec<Root> {
         .collect()
 } // ## Plumbing 
 /// The sender's world, as something the engine can read and write.
-fn here(sender: &CommandSender, settings: &Config) -> Result<PumpkinExtent, String> {
+fn here(sender: &CommandSender) -> Result<PumpkinExtent, String> {
     let world = Sender::of(sender)
         .world
         .ok_or_else(|| missing_world().to_string())?;
 
-    Ok(PumpkinExtent::new(world, settings.world_height).with_actor(&sender.get_name()))
+    Ok(PumpkinExtent::new(world).with_actor(&sender.get_name()))
 }
 /// The world the player is standing in, as a handle.
 fn standing_in(sender: &CommandSender) -> Result<PumpkinWorld, String> {
@@ -343,6 +342,16 @@ mod caption {
     /// `worldedit.pyramid.created` (`strings.json:534`), printed by
     /// `GenerationCommands.pyramid` (`:450`). `//hpyramid` delegates to it (`:425`).
     pub(super) const PYRAMID_CREATED: Caption = Caption::Always("{0} blocks have been created.");
+
+    /// `worldedit.setbiome.changed` as WorldEdit 7 words it, "Biomes were changed for
+    /// approximately {0} blocks.", with FAWE's `worldedit.setbiome.warning`
+    /// (`strings.json:309`) after it. The count is the positions visited, which is what
+    /// `BiomeCommands.setBiome` reports. The warning matters here: the server does not
+    /// resend changed biomes to players who already have the chunk.
+    pub(super) const SETBIOME_CHANGED: Caption = Caption::Always(
+        "Biomes were changed for approximately {0} blocks. You may have to re-join your game \
+         (or close and re-open your world) to see changes.",
+    );
 }
 /// Where a command that needs a position puts it: the argument, or the sender's feet.
 ///
@@ -847,9 +856,7 @@ impl Sub for Overlay {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -908,9 +915,7 @@ impl Sub for Naturalize {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -946,13 +951,7 @@ impl Sub for Naturalize {
                     }
 
                     by_pattern
-                        .entry(match depth {
-                            0 => "The apothem has to be a whole number.",
-
-                            1..=3 => "The apothem has to be no more than the radius.",
-
-                            _ => "The apothem is too large for the radius.",
-                        })
+                        .entry(naturalize_pattern(depth))
                         .or_default()
                         .push(position);
 
@@ -972,7 +971,7 @@ impl Sub for Naturalize {
 
             jobs::enqueue_edit(
                 &player,
-                here(sender, &settings)?,
+                here(sender)?,
                 Box::new(positions.into_iter()),
                 pattern,
                 None,
@@ -985,6 +984,18 @@ impl Sub for Naturalize {
 }
 /// The blocks `//naturalize` rewrites, as FAWE's `Naturalizer` names them in its mask.
 const NATURALIZE_MASK: [&str; 3] = ["minecraft:grass_block", "minecraft:dirt", "minecraft:stone"];
+
+/// The block `//naturalize` puts `depth` blocks below a column's top.
+///
+/// FAWE's `Naturalizer` is a `LayerFunction` over [`NATURALIZE_MASK`]: the topmost
+/// block becomes grass, the next three dirt and everything deeper stone.
+fn naturalize_pattern(depth: i32) -> &'static str {
+    match depth {
+        0 => "minecraft:grass_block",
+        1..=3 => "minecraft:dirt",
+        _ => "minecraft:stone",
+    }
+}
 /// `//fill <pattern> <radius> [depth] [direction]` — fill a cylinder around the player.
 ///
 /// FAWE's radius is clamped to at least one and the depth defaults to one, so
@@ -996,9 +1007,7 @@ impl Sub for Fill {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let radius = number(args, "radius")?.max(1.0);
 
@@ -1048,9 +1057,7 @@ impl Sub for FillRaise {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let radius = number(args, "radius")?.max(1.0);
 
@@ -1131,9 +1138,7 @@ impl<const ABOVE: bool> Sub for Remove<ABOVE> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         // Clamped to at least one, matching FAWE: a size of zero is not a cuboid and the
 
@@ -1165,7 +1170,7 @@ impl<const ABOVE: bool> Sub for Remove<ABOVE> {
             sender,
             extent,
             Box::new(jobs::walk(CuboidRegion::new(low, high))),
-            "The apothem has to be at least one.",
+            "air",
             None,
             // FAWE has one key per direction: `worldedit.removeabove.removed` (:463) and
             // `worldedit.removebelow.removed` (:464). They render identically.
@@ -1514,22 +1519,21 @@ impl Sub for Size {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        // `//size -c` reports the clipboard instead of the selection. FAWE's switch is
-
-        // spelled `-c`; a `bool` argument here parses `true`/`false`, so the spelling is
-
-        // longhand and documented as such.
+        // `//size true` reports the clipboard instead of the selection, standing in for
+        // FAWE's `-c` switch, which a `bool` argument cannot spell.
 
         //
         // Which branch runs is decided by the switch alone. It used to be decided by
 
         // whether the player had a session at all, so a player who had never run a
 
-        // WorldEdit command was told `//size` takes `--clipboard` or nothing.
+        // WorldEdit command was told `//size` takes a clipboard flag or nothing.
 
         let player = sender.get_name();
 
-        if flag(args, "--clipboard") {
+        // Read by the name the tree declares (`size_node`): a flag looked up under a
+        // name no argument uses is always false, which made this branch unreachable.
+        if flag(args, "clipboard") {
             return state::sessions().get(&player).map_or_else(
                 || Err(empty_clipboard()),
                 |session| {
@@ -1691,9 +1695,7 @@ impl Sub for Count {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1729,9 +1731,7 @@ impl Sub for Chunk {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let position = feet(sender)?;
 
@@ -1768,9 +1768,7 @@ impl Sub for Set {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1806,9 +1804,7 @@ impl Sub for Air {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1832,9 +1828,7 @@ impl Sub for Replace {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1874,9 +1868,7 @@ impl Sub for Center {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1898,9 +1890,7 @@ impl Sub for Walls {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1922,9 +1912,7 @@ impl Sub for Faces {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -1949,9 +1937,7 @@ impl<const HOLLOW: bool> Sub for Sphere<HOLLOW> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let center = feet(sender)?;
 
@@ -1993,9 +1979,7 @@ impl<const HOLLOW: bool> Sub for Cyl<HOLLOW> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let center = feet(sender)?;
 
@@ -2057,9 +2041,7 @@ impl Sub for Line {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -2081,17 +2063,17 @@ impl Sub for Line {
         )
     }
 } // ## Clipboard commands 
-/// `//copy`
-struct Copy;
-impl Sub for Copy {
+/// `//copy [-b]`
+///
+/// `BIOMES` is WorldEdit's `-b` switch, which copies the biomes along with the blocks.
+struct Copy<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Copy<BIOMES> {
     fn node() -> &'static str {
         nodes::CLIPBOARD
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -2101,7 +2083,11 @@ impl Sub for Copy {
 
         let origin = anchor(sender, args, "position")?;
 
-        let clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+        let mut clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+
+        if BIOMES {
+            clipboard.capture_biomes(&extent);
+        }
 
         let blocks = clipboard.len();
 
@@ -2126,17 +2112,18 @@ impl Sub for Copy {
 fn copy_caption(blocks: usize) -> String {
     format!("{blocks} blocks affected")
 }
-/// `//cut [pattern]`
-struct Cut;
-impl Sub for Cut {
+/// `//cut [-b] [pattern]`
+///
+/// `-b` copies the biomes as well. As in WorldEdit, the biomes left behind are not
+/// changed.
+struct Cut<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Cut<BIOMES> {
     fn node() -> &'static str {
         nodes::CLIPBOARD
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -2152,10 +2139,14 @@ impl Sub for Cut {
 
         let blocks = region.dimensions().volume();
 
+        let mut clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+
+        if BIOMES {
+            clipboard.capture_biomes(&extent);
+        }
+
         state::sessions().with(&sender.get_name(), |session| {
-            session.set_clipboard(ClipboardHolder::new(
-                worldedit_core::clipboard::Clipboard::capture(&extent, region, origin),
-            ));
+            session.set_clipboard(ClipboardHolder::new(clipboard));
         });
 
         // The air-fill carries no caption: FAWE's `//cut` never prints a `worldedit.set.done`
@@ -2180,55 +2171,72 @@ impl Sub for Cut {
         ))
     }
 }
-/// `//paste [position]`
-struct Paste;
-impl Sub for Paste {
+/// `//paste [-b] [position]`
+///
+/// `-b` pastes the clipboard's biomes as well, when it has any.
+struct Paste<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Paste<BIOMES> {
     fn node() -> &'static str {
         nodes::CLIPBOARD
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let where_to = anchor(sender, args, "position")?;
 
         let player = sender.get_name();
 
-        let prepared: Option<(Vec<(BlockPos, BlockValue)>, BlockPos)> =
-            state::sessions().with(&player, |session| {
-                let holder = session.clipboard()?;
+        type Prepared = (
+            Vec<(BlockPos, BlockValue)>,
+            Vec<(BlockPos, BiomeId)>,
+            BlockPos,
+        );
 
-                let clipboard = holder.clipboard();
+        let prepared: Option<Prepared> = state::sessions().with(&player, |session| {
+            let holder = session.clipboard()?;
 
-                let origin = clipboard.origin();
+            let clipboard = holder.clipboard();
 
-                // The shift moves the clipboard's origin to where the paste is wanted,
+            let origin = clipboard.origin();
 
-                // which is the player's feet unless a position was given. The rotation
+            // The shift moves the clipboard's origin to where the paste is wanted,
 
-                // is applied about the origin first, so `//rotate 90` then pasting beside
+            // which is the player's feet unless a position was given. The rotation
 
-                // the player lands the copy sideways of them rather than rotated around
+            // is applied about the origin first, so `//rotate 90` then pasting beside
 
-                // wherever it was copied.
+            // the player lands the copy sideways of them rather than rotated around
 
-                let shift = where_to.offset(-origin.x, -origin.y, -origin.z);
+            // wherever it was copied.
 
-                Some((clipboard.paste_steps(holder.transform(), shift), origin))
-            });
+            let shift = where_to.offset(-origin.x, -origin.y, -origin.z);
 
-        let Some((steps, origin)) = prepared else {
+            let biomes = if BIOMES {
+                clipboard.biome_steps(holder.transform(), shift)
+            } else {
+                Vec::new()
+            };
+
+            // Through the registry, so a turned paste turns its stairs and signs too.
+            Some((
+                clipboard.paste_steps_with(extent.registry(), holder.transform(), shift),
+                biomes,
+                origin,
+            ))
+        });
+
+        let Some((steps, biomes, origin)) = prepared else {
             return Err("Nothing to paste. //copy or //cut first.".to_string());
         };
 
         let count = steps.len();
 
-        jobs::enqueue_paste(
+        jobs::enqueue_paste_with_biomes(
             &player,
             extent,
             Box::new(steps.into_iter()),
+            biomes,
             limit_for(&player),
         );
 
@@ -2460,9 +2468,7 @@ impl Sub for Gmask {
             }
 
             Some(text) => {
-                let settings = state::config();
-
-                let extent = here(sender, &settings)?;
+                let extent = here(sender)?;
 
                 let mask = mask_of(&text, extent.registry(), &extent)?;
 
@@ -2605,14 +2611,12 @@ impl Sub for Schem {
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
         let sub = word(args, "action")?;
 
-        let settings = state::config();
-
         match sub.as_str() {
-            "save" => schem_save(sender, args, &settings),
+            "save" => schem_save(sender, args),
 
-            "load" => schem_load(sender, args, &settings, false),
+            "load" => schem_load(sender, args, false),
 
-            "paste" => schem_load(sender, args, &settings, true),
+            "paste" => schem_load(sender, args, true),
 
             "list" => schem_list(),
 
@@ -2665,10 +2669,10 @@ fn schem_path(name: &str) -> Result<std::path::PathBuf, String> {
     Ok(schem_folder().join(file))
 }
 /// `//schem save <file>`
-fn schem_save(sender: &CommandSender, args: &ConsumedArgs, settings: &Config) -> Said {
+fn schem_save(sender: &CommandSender, args: &ConsumedArgs) -> Said {
     let region = selection(sender)?;
 
-    let extent = here(sender, settings)?;
+    let extent = here(sender)?;
 
     // FAWE anchors a saved schematic at the player by default, which is what makes a
 
@@ -2676,7 +2680,11 @@ fn schem_save(sender: &CommandSender, args: &ConsumedArgs, settings: &Config) ->
 
     let origin = anchor(sender, args, "position")?;
 
-    let clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+    // The biomes go in too, since the file is read straight from the world rather than
+    // from a clipboard that could have been copied with or without `-b`.
+    let mut clipboard = worldedit_core::clipboard::Clipboard::capture(&extent, region, origin);
+
+    clipboard.capture_biomes(&extent);
 
     let blocks = clipboard.len();
 
@@ -2684,13 +2692,15 @@ fn schem_save(sender: &CommandSender, args: &ConsumedArgs, settings: &Config) ->
 
     // it is the only thing that knows the names. A state it cannot name would be written
 
-    // as air, which is why this is an error rather than a fallback.
+    // as air, which is why this is an error rather than a fallback. The palette key is the
+
+    // whole state, properties included, or every stair and log loads as its default.
 
     let registry = extent.registry();
 
-    let name_of = |state: u16| registry.block_name(state).map(str::to_string);
+    let name_of = |state: u16| registry.state_string(state).map(str::to_string);
 
-    let bytes = worldedit_core::schematic::write(&clipboard, &name_of)
+    let bytes = worldedit_core::schematic::write_with_biomes(&clipboard, &name_of, &Biomes)
         .map_err(|problem| format!("could not write the schematic: {problem}"))?;
 
     let path = schem_path(&word(args, "file")?)?;
@@ -2715,15 +2725,7 @@ fn schem_save(sender: &CommandSender, args: &ConsumedArgs, settings: &Config) ->
 /// `load` leaves the schematic on the clipboard for a later `//paste`, which is what
 /// FAWE's `//schem load` does. `paste` does the paste in the same step, which saves a
 /// round trip but is not a WorldEdit command.
-fn schem_load(
-    sender: &CommandSender,
-
-    args: &ConsumedArgs,
-
-    settings: &Config,
-
-    paste_now: bool,
-) -> Said {
+fn schem_load(sender: &CommandSender, args: &ConsumedArgs, paste_now: bool) -> Said {
     let player = sender.get_name();
 
     let path = schem_path(&word(args, "file")?)?;
@@ -2731,9 +2733,9 @@ fn schem_load(
     let bytes = std::fs::read(&path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
 
-    let extent = here(sender, settings)?;
+    let extent = here(sender)?;
 
-    let clipboard = worldedit_core::schematic::read(&bytes, extent.registry())
+    let clipboard = worldedit_core::schematic::read_with_biomes(&bytes, extent.registry(), &Biomes)
         .map_err(|problem| problem.to_string())?;
 
     let blocks = clipboard.len();
@@ -2821,9 +2823,7 @@ impl Sub for Hollow {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -2913,9 +2913,7 @@ impl Sub for ReplaceNear {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let radius = integer(args, "radius")?.max(1);
 
@@ -2969,9 +2967,7 @@ impl Sub for Up {
             .as_player()
             .ok_or_else(|| "Moved up {distance} block(s) to {}.".to_string())?;
 
-        let settings = state::config();
-
-        let mut extent = here(sender, &settings)?;
+        let mut extent = here(sender)?;
 
         let (x, y, z) = player.get_position();
 
@@ -3002,24 +2998,24 @@ impl Sub for Up {
         Ok(format!("Moved up {distance} block(s) to {}.", show(to)))
     }
 }
-/// `//move <count> [direction] [pattern]`
+/// `//move [-b] <count> [direction] [pattern]`
 ///
 /// Moves the *selection's own contents*, which is what FAWE's `//move` does — it takes a
 /// `@Selection Region`, not a clipboard. An earlier version of this moved the clipboard,
 /// which is a different command FAWE does not have; `//move 5 up` on a build with
 /// something selected has to lift the build, not complain there is no clipboard.
-struct Move;
-impl Sub for Move {
+///
+/// `-b` moves the biomes too. As in WorldEdit, the biomes left behind are not changed.
+struct Move<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Move<BIOMES> {
     fn node() -> &'static str {
         nodes::EDIT
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
         let world = standing_in(sender)?;
 
-        let extent = PumpkinExtent::new(world, settings.world_height);
+        let extent = PumpkinExtent::new(world);
 
         let region = selection(sender)?;
 
@@ -3057,6 +3053,12 @@ impl Sub for Move {
             steps.push((pair.to, block));
         }
 
+        let biomes = if BIOMES {
+            worldedit_core::relocate::biome_pairs(&extent, &pairs)
+        } else {
+            Vec::new()
+        };
+
         let player = sender.get_name();
 
         let moved = steps.len();
@@ -3086,31 +3088,32 @@ impl Sub for Move {
 
         // handle inside it is not `Clone`, and the first one has already moved.
 
-        jobs::enqueue_paste(
+        jobs::enqueue_paste_with_biomes(
             &player,
-            PumpkinExtent::new(standing_in(sender)?, settings.world_height),
+            PumpkinExtent::new(standing_in(sender)?),
             Box::new(steps.into_iter()),
+            biomes,
             limit_for(&player),
         );
 
         Ok(format!("Moved {moved} blocks {count} block(s)."))
     }
 }
-/// `//stack <count> [direction] [distance]`
+/// `//stack [-b] <count> [distance] [direction]`
 ///
 /// Stacks the *selection's own contents* along a direction, which is what FAWE's
 /// `//stack` does — it too takes a `@Selection Region`. A clipboard has no need of
 /// stacking: pasting it repeatedly is what `//paste -a -s` already arranges.
-struct Stack;
-impl Sub for Stack {
+///
+/// `-b` stacks the biomes too.
+struct Stack<const BIOMES: bool>;
+impl<const BIOMES: bool> Sub for Stack<BIOMES> {
     fn node() -> &'static str {
         nodes::EDIT
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let region = selection(sender)?;
 
@@ -3203,10 +3206,17 @@ impl Sub for Stack {
 
         let blocks = steps.len();
 
-        jobs::enqueue_paste(
+        let biomes = if BIOMES {
+            worldedit_core::relocate::biome_pairs(&extent, &pairs)
+        } else {
+            Vec::new()
+        };
+
+        jobs::enqueue_paste_with_biomes(
             &player,
             extent,
             Box::new(steps.into_iter()),
+            biomes,
             limit_for(&player),
         );
 
@@ -3221,9 +3231,7 @@ impl<const HOLLOW: bool> Sub for Pyramid<HOLLOW> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let size = integer(args, "size")?;
 
@@ -3261,9 +3269,7 @@ impl<const HOLLOW: bool> Sub for Cone<HOLLOW> {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let height = present(args, "height").then(|| integer(args, "height"));
 
@@ -3341,7 +3347,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             // The pattern is resolved now rather than on the click so a typo is reported
 
@@ -3392,7 +3398,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3421,7 +3427,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3481,7 +3487,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3506,7 +3512,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3552,7 +3558,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3592,7 +3598,7 @@ mod brushes {
         }
 
         async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-            let extent = here(sender, &state::config())?;
+            let extent = here(sender)?;
 
             let pattern = word(args, "pattern")?;
 
@@ -3653,9 +3659,7 @@ impl Sub for Info {
     }
 
     async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
-        let settings = state::config();
-
-        let extent = here(sender, &settings)?;
+        let extent = here(sender)?;
 
         let position = anchor(sender, args, "position")?;
 
@@ -3664,6 +3668,131 @@ impl Sub for Info {
             show(position),
             describe(&extent, position)
         ))
+    }
+} // ## Biome commands
+/// `/biomelist [-p <page>]`
+struct BiomeList;
+impl Sub for BiomeList {
+    fn node() -> &'static str {
+        nodes::BIOME_LIST
+    }
+
+    async fn run(_sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        let page = optional_integer(args, "page", 1)?;
+
+        biome_list_page(page)
+    }
+}
+/// How many biomes one `/biomelist` page holds: `PaginationBox.IDEAL_ROWS_FOR_PLAYER`.
+const BIOMES_PER_PAGE: usize = 8;
+/// One page of `/biomelist`, as `PaginationBox.create` lays it out.
+///
+/// The title is `BiomeCommands.biomeList`'s "Available Biomes", the page line is the
+/// box's "Page {page}/{count}" footer, and a page outside the list is
+/// `worldedit.error.invalid-page` (`strings.json:250`). Java shows each biome's
+/// translated name beside its id; this shows the id, which is what `//setbiome` takes.
+fn biome_list_page(page: i32) -> Said {
+    let count = biomes::NAMES.len().div_ceil(BIOMES_PER_PAGE);
+    let index = usize::try_from(page)
+        .ok()
+        .filter(|page| (1..=count).contains(page))
+        .ok_or_else(|| "Invalid page number".to_string())?;
+    let mut lines = vec!["Available Biomes".to_string()];
+    lines.extend(
+        biomes::NAMES
+            .iter()
+            .skip((index - 1) * BIOMES_PER_PAGE)
+            .take(BIOMES_PER_PAGE)
+            .map(|name| (*name).to_string()),
+    );
+    lines.push(format!("Page {index}/{count}"));
+    Ok(lines.join("\n"))
+}
+/// `/biomeinfo [-t|-p]`
+///
+/// `MODE` is the switch: none reads the selection, `t` the block in the player's line
+/// of sight and `p` the block they stand in, as `BiomeCommands.biomeInfo` does.
+struct BiomeInfo<const MODE: char>;
+impl<const MODE: char> Sub for BiomeInfo<MODE> {
+    fn node() -> &'static str {
+        nodes::BIOME_INFO
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, _args: &ConsumedArgs) -> Said {
+        let (positions, caption): (Box<dyn Iterator<Item = BlockPos>>, &str) = match MODE {
+            't' => {
+                let player = sender
+                    .as_player()
+                    .ok_or_else(|| "Raytracing commands require a player!".to_string())?;
+                let target = player
+                    .ray_trace_block(BIOME_TRACE_REACH, false)
+                    .ok_or_else(|| "No block in sight!".to_string())?;
+                (
+                    Box::new(std::iter::once(crate::world::from_wit(target.pos))),
+                    "Biomes at line of sight point: {0}",
+                )
+            }
+            'p' => {
+                let [x, y, z] = Sender::of(sender).position.ok_or_else(|| {
+                    "Command sender must be present in the world to use the -p flag.".to_string()
+                })?;
+                (
+                    Box::new(std::iter::once(BlockPos::new(x, y, z))),
+                    "Biomes at your position: {0}",
+                )
+            }
+            _ => (
+                Box::new(biome::cells(selection(sender)?)),
+                "Biomes in your selection: {0}",
+            ),
+        };
+        let extent = here(sender)?;
+        // Folded as the walk runs, not collected first: a selection can be
+        // millions of cells and there are only a handful of biomes to name.
+        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for position in positions {
+            if let Some(name) = extent.get_biome(position).and_then(biomes::name_of) {
+                names.insert(name);
+            }
+        }
+        Ok(caption.replacen("{0}", &names.into_iter().collect::<Vec<_>>().join(", "), 1))
+    }
+}
+/// How far `/biomeinfo -t` looks: `player.getBlockTrace(300)`.
+const BIOME_TRACE_REACH: f64 = 300.0;
+/// `//setbiome [-p] <biome>`
+///
+/// `AT_POSITION` is the `-p` switch, which sets the biome at the player's own block
+/// instead of over the selection. FAWE applies the global mask, so this does too.
+struct SetBiome<const AT_POSITION: bool>;
+impl<const AT_POSITION: bool> Sub for SetBiome<AT_POSITION> {
+    fn node() -> &'static str {
+        nodes::BIOME_SET
+    }
+
+    async fn run(sender: &CommandSender, _server: &Server, args: &ConsumedArgs) -> Said {
+        let text = word(args, "biome")?;
+        let biome = biomes::parse(&text).ok_or_else(|| biomes::unknown(&text))?;
+        let region = if AT_POSITION {
+            let [x, y, z] = Sender::of(sender).position.ok_or_else(|| {
+                "Command sender must be present in the world to use the -p flag.".to_string()
+            })?;
+            let position = BlockPos::new(x, y, z);
+            CuboidRegion::new(position, position)
+        } else {
+            selection(sender)?
+        };
+        let extent = here(sender)?;
+        let player = sender.get_name();
+        jobs::enqueue_biome(
+            &player,
+            extent,
+            jobs::walk(region),
+            biome,
+            mask_for(&player, None),
+            caption::SETBIOME_CHANGED,
+        );
+        Ok(String::new())
     }
 } // ## The trees // // Every builder takes the literal it is to be spelled as, so `//set` and // `/worldedit set` come out of the same call. That is the only thing keeping the two // forms from drifting apart, which is exactly what happens when each is written twice. 
 /// A node a subcommand's subtree can be hung off.
@@ -3765,9 +3894,8 @@ fn shift_node<T: Attach>(top: T) -> T {
 fn size_node<T: Attach>(top: T) -> T {
     // `//size` alone reports the selection; `//size -c <name>` reports the clipboard.
 
-    // The `-c` is a switch, which Brigadier cannot express as the single-character `-c`
-
-    // players know, so it is spelled `--clipboard` here and documented as such.
+    // FAWE's `-c` switch cannot be expressed in Brigadier, so the clipboard is asked for
+    // with a boolean argument: `//size true`.
 
     top.execute(sub::<Size>())
         .then(CommandNode::argument("clipboard", boolean()).execute(sub::<Size>()))
@@ -3775,7 +3903,7 @@ fn size_node<T: Attach>(top: T) -> T {
 /// `//count [mask]`
 fn count_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Count>())
-        .then(block_arg("mask", single_word()).execute(sub::<Count>()))
+        .then(block_arg("mask", greedy()).execute(sub::<Count>()))
 }
 /// `//chunk`
 fn chunk_node<T: Attach>(top: T) -> T {
@@ -3783,7 +3911,7 @@ fn chunk_node<T: Attach>(top: T) -> T {
 }
 /// `//set <pattern>`
 fn set_node<T: Attach>(top: T) -> T {
-    top.then(block_arg("pattern", &ArgumentType::String(StringType::Greedy)).execute(sub::<Set>()))
+    top.then(block_arg("pattern", greedy()).execute(sub::<Set>()))
 }
 /// `//air`, which takes nothing.
 fn air_node<T: Attach>(top: T) -> T {
@@ -3810,7 +3938,7 @@ fn replace_node<T: Attach>(top: T) -> T {
     // collapses into the other in the host's builder.
     let to = || block_arg("to", quotable());
     top.then(to().execute(sub::<Replace>()))
-        .then(block_arg("from", single_word()).then(to().execute(sub::<Replace>())))
+        .then(block_arg("from", quotable()).then(to().execute(sub::<Replace>())))
 }
 /// `//center <pattern>`
 fn center_node<T: Attach>(top: T) -> T {
@@ -3835,7 +3963,7 @@ fn sphere_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     // continuation: the dispatcher would match `water` against the pattern, find every
     // radius branch unable to read it as a number, and run nothing at all. `cone_node`
     // gets this right already and the two are worth reading side by side.
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || block_arg("pattern", quotable());
     let radius = || CommandNode::argument("radius", double());
     let radius2 = || CommandNode::argument("radius2", double());
     let radius3 = || CommandNode::argument("radius3", double());
@@ -3870,7 +3998,7 @@ fn sphere_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
 fn cyl_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     // Nested under the pattern for the same reason as `sphere_node`: these are
     // continuations of the pattern, not alternatives to it.
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || block_arg("pattern", quotable());
     let radius = || CommandNode::argument("radius", double());
     let radius2 = || CommandNode::argument("radius2", double());
     let height = || CommandNode::argument("height", integer_type());
@@ -3891,27 +4019,63 @@ fn cyl_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
 /// `//line <pattern> [thickness]`
 fn line_node<T: Attach>(top: T) -> T {
     top.then(
-        block_arg("pattern", single_word())
+        block_arg("pattern", quotable())
             .execute(sub::<Line>())
             .then(CommandNode::argument("thickness", double()).execute(sub::<Line>())),
     )
 }
 
-/// `//copy`, which takes nothing.
+/// `//copy [-b]`
+///
+/// A switch is a literal, which the dispatcher prefers over an argument that could also
+/// read it, so `-b` is never taken for a pattern or a position.
 fn copy_node<T: Attach>(top: T) -> T {
-    top.execute(sub::<Copy>())
+    top.execute(sub::<Copy<false>>())
+        .then(CommandNode::literal("-b").execute(sub::<Copy<true>>()))
 }
 
-/// `//cut [pattern]`
+/// `//cut [-b] [pattern]`
 fn cut_node<T: Attach>(top: T) -> T {
-    top.execute(sub::<Cut>())
-        .then(block_arg("pattern", single_word()).execute(sub::<Cut>()))
+    top.execute(sub::<Cut<false>>())
+        .then(block_arg("pattern", greedy()).execute(sub::<Cut<false>>()))
+        .then(
+            CommandNode::literal("-b")
+                .execute(sub::<Cut<true>>())
+                .then(block_arg("pattern", greedy()).execute(sub::<Cut<true>>())),
+        )
 }
 
-/// `//paste [position]`
+/// `//paste [-b] [position]`
 fn paste_node<T: Attach>(top: T) -> T {
-    top.execute(sub::<Paste>())
-        .then(CommandNode::argument("position", block_pos()).execute(sub::<Paste>()))
+    top.execute(sub::<Paste<false>>())
+        .then(CommandNode::argument("position", block_pos()).execute(sub::<Paste<false>>()))
+        .then(
+            CommandNode::literal("-b")
+                .execute(sub::<Paste<true>>())
+                .then(CommandNode::argument("position", block_pos()).execute(sub::<Paste<true>>())),
+        )
+}
+
+/// `/biomelist [-p <page>]`
+fn biome_list_node<T: Attach>(top: T) -> T {
+    top.execute(sub::<BiomeList>()).then(
+        CommandNode::literal("-p")
+            .then(CommandNode::argument("page", integer_type()).execute(sub::<BiomeList>())),
+    )
+}
+
+/// `/biomeinfo [-t|-p]`
+fn biome_info_node<T: Attach>(top: T) -> T {
+    top.execute(sub::<BiomeInfo<' '>>())
+        .then(CommandNode::literal("-t").execute(sub::<BiomeInfo<'t'>>()))
+        .then(CommandNode::literal("-p").execute(sub::<BiomeInfo<'p'>>()))
+}
+
+/// `//setbiome [-p] <biome>`
+fn set_biome_node<T: Attach>(top: T) -> T {
+    let biome = || suggest_words(CommandNode::argument("biome", greedy()), &biomes::NAMES);
+    top.then(biome().execute(sub::<SetBiome<false>>()))
+        .then(CommandNode::literal("-p").then(biome().execute(sub::<SetBiome<true>>())))
 }
 
 /// `//rotate <angle>`
@@ -3950,7 +4114,7 @@ fn clear_history_node<T: Attach>(top: T) -> T {
 /// `//gmask [mask]`
 fn gmask_node<T: Attach>(top: T) -> T {
     top.execute(sub::<Gmask>())
-        .then(block_arg("mask", single_word()).execute(sub::<Gmask>()))
+        .then(block_arg("mask", greedy()).execute(sub::<Gmask>()))
 }
 
 /// `//limit [amount]`
@@ -3974,33 +4138,45 @@ fn hollow_node<T: Attach>(top: T) -> T {
     )
 }
 
-/// `//move <count> [direction] [pattern]`
+/// `//move [-b] <count> [direction] [pattern]`
 fn move_node<T: Attach>(top: T) -> T {
+    top.then(move_arguments::<false>())
+        .then(CommandNode::literal("-b").then(move_arguments::<true>()))
+}
+
+/// The arguments of `//move`, after any switch.
+fn move_arguments<const BIOMES: bool>() -> CommandNode {
     // FAWE's order is count, direction, pattern. Each prefix is accepted so a truncated
     // command runs with defaults and a wrong one reports a syntax error rather than
     // silently reading a pattern as a direction.
-    let done = || sub::<Move>();
+    let done = || sub::<Move<BIOMES>>();
     let count = || CommandNode::argument("count", integer_type()).execute(done());
     let direction = || CommandNode::argument("direction", single_word()).execute(done());
     let pattern = || block_arg("pattern", quotable()).execute(done());
 
-    top.then(count().then(direction().then(pattern())))
+    count().then(direction().then(pattern()))
 }
 
-/// `//stack <count> [distance] [direction]`
+/// `//stack [-b] <count> [distance] [direction]`
 fn stack_node<T: Attach>(top: T) -> T {
-    let done = || sub::<Stack>();
+    top.then(stack_arguments::<false>())
+        .then(CommandNode::literal("-b").then(stack_arguments::<true>()))
+}
+
+/// The arguments of `//stack`, after any switch.
+fn stack_arguments<const BIOMES: bool>() -> CommandNode {
+    let done = || sub::<Stack<BIOMES>>();
     let count = || CommandNode::argument("count", integer_type()).execute(done());
     let distance = || CommandNode::argument("distance", integer_type()).execute(done());
     let direction = || CommandNode::argument("direction", single_word()).execute(done());
 
-    top.then(count().then(distance().then(direction())))
+    count().then(distance().then(direction()))
 }
 
 /// `//pyramid <pattern> <size>` or `//hpyramid`
 fn pyramid_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     top.then(
-        block_arg("pattern", single_word())
+        block_arg("pattern", quotable())
             .then(CommandNode::argument("size", integer_type()).execute(sub::<Pyramid<HOLLOW>>())),
     )
 }
@@ -4010,7 +4186,7 @@ fn cone_node<const HOLLOW: bool, T: Attach>(top: T) -> T {
     let done = || sub::<Cone<HOLLOW>>();
 
     top.then(
-        block_arg("pattern", single_word())
+        block_arg("pattern", quotable())
             .execute(done())
             .then(CommandNode::argument("radius", double()).execute(done()))
             .then(CommandNode::argument("height", integer_type()).execute(done())),
@@ -4051,10 +4227,10 @@ fn replace_near_node<T: Attach>(top: T) -> T {
         let mut argument = CommandNode::argument(name, integer_type());
 
         for spelling in spellings {
-            let mut branch = block_arg(spelling[spelling.len() - 1], single_word()).execute(done());
+            let mut branch = block_arg(spelling[spelling.len() - 1], quotable()).execute(done());
 
             for name in spelling[..spelling.len() - 1].iter().rev() {
-                branch = block_arg(name, single_word()).then(branch);
+                branch = block_arg(name, quotable()).then(branch);
             }
 
             argument = argument.then(branch);
@@ -4123,7 +4299,7 @@ fn set_brush_node() -> CommandNode {
 
 /// `//brush cylinder [pattern] [radius] [height]`
 fn cylinder_brush_node() -> CommandNode {
-    let pattern = || block_arg("pattern", single_word()).execute(sub::<brushes::Cylinder>());
+    let pattern = || block_arg("pattern", quotable()).execute(sub::<brushes::Cylinder>());
     let radius = || CommandNode::argument("radius", double()).execute(sub::<brushes::Cylinder>());
     let height =
         || CommandNode::argument("height", integer_type()).execute(sub::<brushes::Cylinder>());
@@ -4139,7 +4315,7 @@ fn cylinder_brush_node() -> CommandNode {
 
 /// `//brush line [pattern] [height]`
 fn line_brush_node() -> CommandNode {
-    let pattern = || block_arg("pattern", single_word()).execute(sub::<brushes::Line>());
+    let pattern = || block_arg("pattern", quotable()).execute(sub::<brushes::Line>());
     let height = || CommandNode::argument("height", integer_type()).execute(sub::<brushes::Line>());
 
     CommandNode::literal("line")
@@ -4165,7 +4341,7 @@ fn smooth_brush_node() -> CommandNode {
 
 /// `//brush raise [pattern] [count] [radius]` and `//brush lower`
 fn move_brush_node<const DOWN: bool>(brush: &'static str) -> CommandNode {
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || block_arg("pattern", quotable());
     let count = || CommandNode::argument("count", integer_type());
     let radius = || CommandNode::argument("radius", double());
     CommandNode::literal(brush)
@@ -4183,7 +4359,7 @@ fn move_brush_node<const DOWN: bool>(brush: &'static str) -> CommandNode {
 
 /// `//brush <name> [pattern] [radius]` — the brushes that take a pattern and a size.
 fn pattern_brush_node<T: Sub + Send + Sync + 'static>(brush: &'static str) -> CommandNode {
-    let pattern = || block_arg("pattern", single_word());
+    let pattern = || block_arg("pattern", quotable());
     let radius = || CommandNode::argument("radius", double());
     CommandNode::literal(brush)
         .execute(sub::<T>())
@@ -4536,6 +4712,30 @@ const SPECS: &[Spec] = &[
         short: info_node::<Command>,
     },
     Spec {
+        names: &["//biomelist", "//biomels", "//listbiomes"],
+        bare: "biomelist",
+        description: "List the biomes //setbiome can set",
+        node: nodes::BIOME_LIST,
+        build: biome_list_node::<CommandNode>,
+        short: biome_list_node::<Command>,
+    },
+    Spec {
+        names: &["//biomeinfo"],
+        bare: "biomeinfo",
+        description: "Report the biomes in the selection, at you, or where you look",
+        node: nodes::BIOME_INFO,
+        build: biome_info_node::<CommandNode>,
+        short: biome_info_node::<Command>,
+    },
+    Spec {
+        names: &["//setbiome"],
+        bare: "setbiome",
+        description: "Set the biome of the selection or of your position",
+        node: nodes::BIOME_SET,
+        build: set_biome_node::<CommandNode>,
+        short: set_biome_node::<Command>,
+    },
+    Spec {
         names: &["//schem", "//schematic"],
         bare: "schem",
         description: "Save, load, paste or list Sponge v3 schematics",
@@ -4706,6 +4906,40 @@ pub fn all() -> Vec<Root> {
 
 #[cfg(test)]
 mod tests {
+    /// `//naturalize` lays grass over three dirt over stone, as FAWE's `Naturalizer`
+    /// does. The depth table used to hold unrelated error sentences, which made the
+    /// command fail to parse its own pattern.
+    #[test]
+    fn naturalize_layers_grass_dirt_and_stone() {
+        assert_eq!(super::naturalize_pattern(0), "minecraft:grass_block");
+        for depth in 1..=3 {
+            assert_eq!(super::naturalize_pattern(depth), "minecraft:dirt");
+        }
+        assert_eq!(super::naturalize_pattern(4), "minecraft:stone");
+    }
+
+    /// `/biomelist` pages through every biome eight at a time, as `PaginationBox` does,
+    /// and refuses a page that is not there rather than showing an empty one.
+    #[test]
+    fn the_biome_list_is_paged_like_worldedits() {
+        let first = super::biome_list_page(1).expect("the first page");
+        let lines: Vec<&str> = first.lines().collect();
+        assert_eq!(lines[0], "Available Biomes");
+        assert_eq!(lines[1], "minecraft:badlands");
+        assert_eq!(lines.len(), 1 + super::BIOMES_PER_PAGE + 1);
+        let pages = super::biomes::NAMES.len().div_ceil(super::BIOMES_PER_PAGE);
+        assert_eq!(lines[lines.len() - 1], format!("Page 1/{pages}"));
+
+        let last = super::biome_list_page(pages as i32).expect("the last page");
+        assert!(last.contains("minecraft:wooded_badlands"), "{last}");
+        for page in [0, -1, pages as i32 + 1] {
+            assert_eq!(
+                super::biome_list_page(page),
+                Err("Invalid page number".to_string())
+            );
+        }
+    }
+
     #[test]
     fn set_preserves_weighted_patterns_and_unwraps_quoted_patterns() {
         assert_eq!(super::set_pattern("50%air,50%stone"), "50%air,50%stone");

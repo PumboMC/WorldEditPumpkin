@@ -23,10 +23,10 @@
 //!
 //! Collapsing the two into one rule breaks both of the first pair.
 //!
-//! A leading `#` selects one of the named masks below. `##tag` is a block tag and
-//! is not supported here: the Pumpkin plugin interface exposes no tag registry. A
-//! single `#` followed by anything unrecognised is an error rather than being read
-//! as a block name, which is what makes a typo visible instead of matching nothing.
+//! A leading `#` selects one of the named masks below, and `##tag` accepts every
+//! block in a block tag such as `##logs`. A single `#` followed by anything
+//! unrecognised is an error rather than being read as a block name, which is what
+//! makes a typo visible instead of matching nothing.
 
 use std::sync::{Arc, Mutex};
 
@@ -370,6 +370,8 @@ pub enum MaskError {
     UnknownMask(String),
     /// A block name the server does not have.
     UnknownBlock(String),
+    /// A block tag the server does not have, or one with no blocks in it.
+    UnknownTag(String),
     /// A prefix was written with the wrong number of arguments.
     BadArity {
         /// The prefix that was written.
@@ -401,6 +403,8 @@ impl std::fmt::Display for MaskError {
             }
             Self::UnknownMask(name) => write!(formatter, "Unknown mask: '{name}'"),
             Self::UnknownBlock(name) => write!(formatter, "No block found for '{name}'."),
+            // `worldedit.error.unknown-tag`.
+            Self::UnknownTag(tag) => write!(formatter, "Tag name '{tag}' was not recognized."),
             Self::BadArity {
                 name,
                 expected,
@@ -798,10 +802,26 @@ fn parse_body(token: &str, resolver: &dyn BlockResolver) -> Result<Mask, MaskErr
         // everything after `=` is the expression.
         return Err(MaskError::Unsupported("an `=` expression mask"));
     }
+    if let Some(tag) = token.strip_prefix("##") {
+        return tag_mask(tag, resolver);
+    }
     if let Some(name) = token.strip_prefix('#') {
         return named_mask(name);
     }
     block_mask(token, resolver)
+}
+
+/// `##tag`, any state of any block in a block tag: `BlockCategoryMask`.
+///
+/// `##*tag` is the same mask, because this one already accepts every state.
+fn tag_mask(tag: &str, resolver: &dyn BlockResolver) -> Result<Mask, MaskError> {
+    let tag = tag.strip_prefix('*').unwrap_or(tag).to_ascii_lowercase();
+    match resolver.blocks_in_tag(&tag) {
+        Some(blocks) if !blocks.is_empty() => Ok(Mask::Blocks(
+            blocks.into_iter().map(BlockRef::Type).collect(),
+        )),
+        _ => Err(MaskError::UnknownTag(tag)),
+    }
 }
 
 /// The masks a leading `#` selects.
@@ -831,7 +851,6 @@ fn named_mask(name: &str) -> Result<Mask, MaskError> {
                 "a `#region` selection mask, which needs the session's selection",
             ))
         }
-        other if other.starts_with('#') => Err(MaskError::Unsupported("a `##` block tag mask")),
         other => Err(MaskError::UnknownMask(other.to_string())),
     }
 }
@@ -1024,6 +1043,16 @@ mod tests {
                 6 => "water",
                 _ => "other",
             })
+        }
+
+        /// Tag members come back bare, as the host lists them.
+        fn blocks_in_tag(&self, tag: &str) -> Option<Vec<String>> {
+            match tag {
+                "logs" | "minecraft:logs" => Some(vec!["oak_log".to_string()]),
+                "base_stone_overworld" => Some(vec!["stone".to_string(), "dirt".to_string()]),
+                "empty" => Some(Vec::new()),
+                _ => None,
+            }
         }
     }
 
@@ -1297,10 +1326,52 @@ mod tests {
             parse("#flurb", &TestBlocks, BOUNDS),
             Err(MaskError::UnknownMask(name)) if name == "flurb"
         ));
-        assert!(matches!(
-            parse("##logs", &TestBlocks, BOUNDS),
-            Err(MaskError::Unsupported("a `##` block tag mask"))
+    }
+
+    /// `##tag` accepts every block in the tag and nothing else, and `##*tag` is the
+    /// same mask.
+    #[test]
+    fn a_tag_mask_accepts_the_blocks_in_the_tag() {
+        for mask in ["##base_stone_overworld", "##*base_stone_overworld"] {
+            assert!(
+                accepts(&ok(mask), &one_block(1), BlockPos::new(0, 0, 0)),
+                "{mask}"
+            );
+            assert!(
+                accepts(&ok(mask), &one_block(2), BlockPos::new(0, 0, 0)),
+                "{mask}"
+            );
+            assert!(
+                !accepts(&ok(mask), &one_block(3), BlockPos::new(0, 0, 0)),
+                "{mask}"
+            );
+        }
+        assert!(accepts(
+            &ok("##minecraft:logs"),
+            &one_block(3),
+            BlockPos::new(0, 0, 0)
         ));
+        assert!(accepts(
+            &ok("!##logs"),
+            &one_block(1),
+            BlockPos::new(0, 0, 0)
+        ));
+    }
+
+    /// A tag the server does not know, or one with nothing in it, is reported rather
+    /// than matching nothing.
+    #[test]
+    fn an_unknown_or_empty_tag_is_reported() {
+        for (input, tag) in [
+            ("##flurb", "flurb"),
+            ("##empty", "empty"),
+            ("##LOGS!", "logs!"),
+        ] {
+            assert!(
+                matches!(parse(input, &TestBlocks, BOUNDS), Err(MaskError::UnknownTag(ref name)) if name == tag),
+                "{input}"
+            );
+        }
     }
 
     #[test]

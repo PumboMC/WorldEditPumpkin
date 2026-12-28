@@ -57,6 +57,7 @@ use std::io::{Read, Write};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 
 use crate::{
+    biome::{BiomeId, BiomeResolver},
     block::{BlockResolver, BlockStateInfo, BlockValue},
     clipboard::Clipboard,
     math::BlockPos,
@@ -186,6 +187,27 @@ fn schematic_tag(document: &Compound) -> Result<&Compound, SchematicError> {
 /// naming a block this server does not have is reported by name rather than pasted as
 /// something else.
 pub fn read(bytes: &[u8], resolver: &dyn BlockResolver) -> Result<Clipboard, SchematicError> {
+    read_inner(bytes, resolver, None)
+}
+
+/// [`read`], keeping the schematic's biomes as well.
+///
+/// A biome the server does not have leaves its positions without a biome rather than
+/// failing the load: the blocks are still usable, which is what Java's reader does
+/// when it meets an unknown biome.
+pub fn read_with_biomes(
+    bytes: &[u8],
+    resolver: &dyn BlockResolver,
+    biomes: &dyn BiomeResolver,
+) -> Result<Clipboard, SchematicError> {
+    read_inner(bytes, resolver, Some(biomes))
+}
+
+fn read_inner(
+    bytes: &[u8],
+    resolver: &dyn BlockResolver,
+    biomes: Option<&dyn BiomeResolver>,
+) -> Result<Clipboard, SchematicError> {
     let document = read_envelope(bytes)?;
     let schematic = schematic_tag(&document)?;
     let version = version_of(schematic)?;
@@ -221,7 +243,87 @@ pub fn read(bytes: &[u8], resolver: &dyn BlockResolver) -> Result<Clipboard, Sch
 
     // Already in the clipboard's own YZX order: position was derived from the same
     // axis order the data was walked in, so no transposition happens here.
-    Ok(Clipboard::from_blocks(region, origin, blocks))
+    let mut clipboard = Clipboard::from_blocks(region, origin, blocks);
+    if let Some(resolver) = biomes
+        && let Some(biomes) = decode_biomes(schematic, version, dimensions, resolver)?
+    {
+        clipboard.set_biomes(biomes);
+    }
+    Ok(clipboard)
+}
+
+/// The per-block biomes a schematic stores, or `None` when it stores none.
+///
+/// Version 3 keeps them in a `Biomes` compound shaped like `Blocks`, one entry per
+/// block in the same order. Version 2 keeps `BiomePalette` and `BiomeData` on the
+/// schematic itself with one entry per column, `x + z * width`, which every block in
+/// the column shares.
+fn decode_biomes(
+    schematic: &Compound,
+    version: i32,
+    dimensions: Dimensions,
+    resolver: &dyn BiomeResolver,
+) -> Result<Option<Vec<Option<BiomeId>>>, SchematicError> {
+    let (palette, data, entries) = if version == 2 {
+        let (Some(Value::Compound(palette)), Some(Value::ByteArray(data))) =
+            (schematic.get("BiomePalette"), schematic.get("BiomeData"))
+        else {
+            return Ok(None);
+        };
+        let columns = dimensions.width as usize * dimensions.length as usize;
+        (palette, data, columns)
+    } else {
+        let Some(biomes) = compound_at(schematic, "Biomes") else {
+            return Ok(None);
+        };
+        let (Some(Value::Compound(palette)), Some(Value::ByteArray(data))) =
+            (biomes.get("Palette"), biomes.get("Data"))
+        else {
+            return Err(SchematicError::Missing("a Biomes.Palette and Biomes.Data"));
+        };
+        (palette, data, dimensions.volume())
+    };
+
+    let mut names: Vec<Option<Option<BiomeId>>> = vec![None; palette.len()];
+    for (name, slot) in palette {
+        let index = match slot {
+            Value::Int(index) if *index >= 0 && (*index as usize) < names.len() => *index as usize,
+            _ => {
+                return Err(SchematicError::Palette(format!(
+                    "biome palette entry '{name}' has no usable index"
+                )));
+            }
+        };
+        names[index] = Some(resolver.resolve_biome(name));
+    }
+
+    let mut indices = Vec::with_capacity(entries);
+    let mut cursor = 0usize;
+    while indices.len() < entries {
+        let (index, used) =
+            read_varint(data, cursor).ok_or_else(|| container("the biome data ends early"))?;
+        cursor += used;
+        let biome = names
+            .get(index)
+            .copied()
+            .flatten()
+            .ok_or_else(|| container("the biome data names a palette entry that is missing"))?;
+        indices.push(biome);
+    }
+    if cursor != data.len() {
+        return Err(container("the biome data is longer than the schematic"));
+    }
+
+    if version != 2 {
+        return Ok(Some(indices));
+    }
+    let width = dimensions.width as usize;
+    let length = dimensions.length as usize;
+    Ok(Some(
+        (0..dimensions.volume())
+            .map(|index| indices[index % width + (index / width) % length * width])
+            .collect(),
+    ))
 }
 
 /// The schematic's declared version, which decides where every other tag lives.
@@ -743,6 +845,59 @@ pub fn write(
     clipboard: &Clipboard,
     name_of: &dyn Fn(u16) -> Option<String>,
 ) -> Result<Vec<u8>, SchematicError> {
+    write_inner(clipboard, name_of, None)
+}
+
+/// [`write`], adding a `Biomes` section when the clipboard carries biomes.
+///
+/// The section is the version 3 one: a palette of biome ids and one entry per block in
+/// the same order as `Blocks.Data`, which is what `SpongeSchematicV3Writer.writeBiomes`
+/// produces. It is left out when any block's biome cannot be named, because the format
+/// has no way to say "unknown" and a guess would paste the wrong biome.
+pub fn write_with_biomes(
+    clipboard: &Clipboard,
+    name_of: &dyn Fn(u16) -> Option<String>,
+    biomes: &dyn BiomeResolver,
+) -> Result<Vec<u8>, SchematicError> {
+    write_inner(clipboard, name_of, Some(biomes))
+}
+
+/// The `Biomes` compound for a clipboard, or `None` if it cannot be written in full.
+fn encode_biomes(
+    clipboard: &Clipboard,
+    dimensions: Dimensions,
+    resolver: &dyn BiomeResolver,
+) -> Option<Compound> {
+    if !clipboard.has_biomes() {
+        return None;
+    }
+    let minimum = clipboard.region().minimum();
+    let mut palette = Compound::new();
+    let mut data = Vec::with_capacity(dimensions.volume());
+    for index in 0..dimensions.volume() {
+        let biome = clipboard.biome_at(dimensions.position(index, minimum))?;
+        let name = resolver.biome_name(biome)?;
+        let slot = match palette.get(name) {
+            Some(Value::Int(slot)) => usize::try_from(*slot).ok()?,
+            _ => {
+                let slot = palette.len();
+                palette.insert(name.to_string(), Value::Int(i32::try_from(slot).ok()?));
+                slot
+            }
+        };
+        write_varint(slot, &mut data);
+    }
+    Some(Compound::from([
+        ("Palette".into(), Value::Compound(palette)),
+        ("Data".into(), Value::ByteArray(data)),
+    ]))
+}
+
+fn write_inner(
+    clipboard: &Clipboard,
+    name_of: &dyn Fn(u16) -> Option<String>,
+    biomes: Option<&dyn BiomeResolver>,
+) -> Result<Vec<u8>, SchematicError> {
     let region = clipboard.region();
     let minimum = region.minimum();
     let dimensions = Dimensions {
@@ -809,7 +964,9 @@ pub fn write(
         )])),
     )]);
 
-    let schematic = Compound::from([
+    let biomes = biomes.and_then(|resolver| encode_biomes(clipboard, dimensions, resolver));
+
+    let mut schematic = Compound::from([
         ("Version".into(), Value::Int(VERSION)),
         ("DataVersion".into(), Value::Int(DATA_VERSION)),
         ("Metadata".into(), Value::Compound(metadata)),
@@ -833,6 +990,9 @@ pub fn write(
         ),
         ("Blocks".into(), Value::Compound(blocks)),
     ]);
+    if let Some(biomes) = biomes {
+        schematic.insert("Biomes".into(), Value::Compound(biomes));
+    }
 
     // The unnamed root holding a `Schematic` member, which is the document FAWE's v3
     // writer produces: `LinRootEntry("", ...)` at `SpongeSchematicV3Writer.java:64`.

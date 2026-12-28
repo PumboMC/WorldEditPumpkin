@@ -76,6 +76,14 @@ pub trait BlockResolver {
     /// The namespaced block id a block-state id belongs to, for mask matching
     /// against block names rather than whole states.
     fn block_name(&self, state: u16) -> Option<&str>;
+
+    /// The block types in a block tag such as `minecraft:logs`, for `##tag`.
+    ///
+    /// `None` when the server has no such tag, which is also the answer of a registry
+    /// that knows no tags at all.
+    fn blocks_in_tag(&self, _tag: &str) -> Option<Vec<String>> {
+        None
+    }
 }
 
 #[cfg(test)]

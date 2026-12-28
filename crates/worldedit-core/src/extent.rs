@@ -1,6 +1,6 @@
 //! The engine's view of a world, and the place an edit is applied.
 
-use crate::{block::BlockValue, math::BlockPos};
+use crate::{biome::BiomeId, block::BlockValue, math::BlockPos};
 
 /// Somewhere blocks can be read and written.
 ///
@@ -10,6 +10,11 @@ use crate::{block::BlockValue, math::BlockPos};
 pub trait Extent {
     /// The block at `pos`, with its block entity NBT if it has one.
     fn get_block(&self, pos: BlockPos) -> BlockValue;
+
+    /// The biome at `pos`, or `None` where the extent has no biomes.
+    fn get_biome(&self, _pos: BlockPos) -> Option<BiomeId> {
+        None
+    }
 
     /// The lowest buildable Y in this world.
     fn min_y(&self) -> i32;
@@ -30,4 +35,9 @@ pub trait Extent {
 pub trait WritableExtent: Extent {
     /// Writes a block and returns whether the edit was applied.
     async fn try_set_block(&mut self, pos: BlockPos, block: &BlockValue) -> bool;
+
+    /// Sets the biome of the cell holding `pos`, and returns whether it was applied.
+    async fn try_set_biome(&mut self, _pos: BlockPos, _biome: BiomeId) -> bool {
+        false
+    }
 }

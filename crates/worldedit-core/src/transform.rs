@@ -158,6 +158,14 @@ impl Transform {
     /// block goes back as it came rather than becoming a default: refusing the
     /// paste would turn one unknown state into a whole missing build.
     pub fn transform_block(&self, block: &BlockValue, blocks: &dyn BlockResolver) -> BlockValue {
+        // `BlockTransformExtent.transform` returns the block untouched for an identity
+        // transform (`BlockTransformExtent.java:117-119`). The walk below is not
+        // harmless when nothing turns: it rebuilds a block entity through the sign
+        // rewriter, which knows only `Rot`, and it feeds every property through the
+        // direction tables even when the answer cannot change.
+        if self.is_identity() {
+            return block.clone();
+        }
         let Some(info) = blocks.info(block.state) else {
             return block.clone();
         };
@@ -207,10 +215,14 @@ impl Transform {
             return block.clone();
         };
 
-        let entity = match &block.entity {
-            Some(entity) => self.turn_sign_entity(entity),
-            None => None,
-        };
+        let entity = block
+            .entity
+            .as_deref()
+            .and_then(|entity| self.turn_sign_entity(entity))
+            // A block entity that is not a sign, or a sign whose NBT could not be
+            // read, is carried over unchanged. Dropping it would empty a copied chest
+            // or lose a sign's text just because its rotation could not be rewritten.
+            .or_else(|| block.entity.clone());
         match entity {
             Some(entity) => BlockValue::with_entity(state, entity),
             None => BlockValue::new(state),
@@ -247,6 +259,22 @@ impl Transform {
     /// The value `property` holds after this transform, or `None` when FAWE does
     /// not rotate it.
     fn turn_property(&self, property: &str, value: &str, axis_values: &[String]) -> Option<String> {
+        // A hinge is which side of the door's frame it hangs from, not a direction.
+        // A rotation leaves it alone, and a mirror in the horizontal plane swaps the
+        // two. `BlockTransformExtent` has no hinge case at all, which is the same
+        // answer for every rotation and every mirror in Y.
+        if property == "hinge" {
+            let value = value.to_ascii_lowercase();
+            if !self.mirrors_horizontally() {
+                return Some(value);
+            }
+            return Some(match value.as_str() {
+                "left" => "right".to_string(),
+                "right" => "left".to_string(),
+                _ => value,
+            });
+        }
+
         // `facing` is its own case: every value is exactly one direction, so the
         // answer is just the nearest direction the turn produced.
         if property == "facing" {
@@ -273,6 +301,22 @@ impl Transform {
     /// `CombinedTransform#apply` does.
     fn turn_direction(&self, direction: Direction) -> Direction {
         Direction::closest(self.apply(direction.vector()))
+    }
+
+    /// Whether this transform reverses orientation in the horizontal plane.
+    ///
+    /// This is the sign of the X/Z part of the linear map: a rotation about Y keeps
+    /// it positive, a mirror in X or Z makes it negative, and a mirror in Y leaves X
+    /// and Z alone. A chain multiplies, so two mirrors cancel and a mirror after a
+    /// rotation is still a mirror.
+    fn mirrors_horizontally(&self) -> bool {
+        match self {
+            Self::Identity | Self::RotateY(_) => false,
+            Self::Flip(axis) => matches!(axis, BlockAxis::X | BlockAxis::Z),
+            Self::Then(first, second) => {
+                first.mirrors_horizontally() != second.mirrors_horizontally()
+            }
+        }
     }
 
     /// A sign's `Rot` byte, which FAWE turns alongside the state so the two agree.
@@ -410,26 +454,7 @@ fn direction_groups(
             group("wall", sides),
             group("down", vec![Direction::Down]),
         ]),
-        "hinge" => Some(vec![
-            group(
-                "left",
-                vec![
-                    Direction::North,
-                    Direction::East,
-                    Direction::South,
-                    Direction::West,
-                ],
-            ),
-            group(
-                "right",
-                vec![
-                    Direction::North,
-                    Direction::East,
-                    Direction::South,
-                    Direction::West,
-                ],
-            ),
-        ]),
+        "hinge" => None,
         "axis" => match axis_values.len() {
             2 => Some(vec![
                 group("x", vec![Direction::East, Direction::West]),
@@ -857,6 +882,40 @@ mod tests {
             .as_deref(),
             Some("bottom"),
             "a mirror does not turn the stair over"
+        );
+    }
+
+    /// A hinge is not a direction: a turn leaves it alone, and only a mirror in the
+    /// horizontal plane swaps the two values. A vertical mirror leaves it alone too,
+    /// and two mirrors are a rotation.
+    #[test]
+    fn a_hinge_survives_a_turn_and_swaps_on_a_horizontal_mirror() {
+        for transform in [Transform::Identity, QUARTER_TURN, Transform::RotateY(180.0)] {
+            assert_eq!(
+                transform.turn_property("hinge", "right", &[]),
+                Some("right".to_string()),
+                "{transform:?} moved the hinge"
+            );
+        }
+        assert_eq!(
+            Transform::Flip(BlockAxis::X).turn_property("hinge", "right", &[]),
+            Some("left".to_string())
+        );
+        assert_eq!(
+            Transform::Flip(BlockAxis::Z).turn_property("hinge", "left", &[]),
+            Some("right".to_string())
+        );
+        assert_eq!(
+            Transform::Flip(BlockAxis::Y).turn_property("hinge", "right", &[]),
+            Some("right".to_string()),
+            "a vertical mirror does not move the hinge"
+        );
+        assert_eq!(
+            Transform::Flip(BlockAxis::X)
+                .then(Transform::Flip(BlockAxis::Z))
+                .turn_property("hinge", "right", &[]),
+            Some("right".to_string()),
+            "two mirrors cancel"
         );
     }
 

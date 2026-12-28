@@ -6,11 +6,12 @@ use pumpkin_plugin_api::{
     World as PumpkinWorld,
     world::{
         BlockFlags, BlockPos as WitBlockPos, block_state_to_info, get_all_blocks,
-        get_block_state_by_id, resolve_block_state,
+        get_block_state_by_id, get_blocks_in_tag, resolve_block_state,
     },
 };
 // `Registry` needs no world handle, so a name can be resolved without one.
 use worldedit_core::{
+    biome::BiomeId,
     block::{BlockResolver, BlockStateInfo, BlockValue},
     extent::{Extent, WritableExtent},
     math::BlockPos,
@@ -203,23 +204,29 @@ impl BlockResolver for Registry {
     fn block_name(&self, state: u16) -> Option<&str> {
         block_name(state)
     }
+
+    /// The host answers an unknown tag with an empty list, so empty means unknown.
+    fn blocks_in_tag(&self, tag: &str) -> Option<Vec<String>> {
+        let blocks = get_blocks_in_tag(tag);
+        (!blocks.is_empty()).then_some(blocks)
+    }
 }
 
 impl PumpkinExtent {
-    /// Wraps a world, taking its height from configuration.
+    /// Wraps a world, taking its floor and height from the dimension.
     ///
-    /// The plugin WIT exposes `get-min-y` but not `get-max-y`, so the ceiling has to
-    /// come from configuration rather than from the host. See the README's "Known
-    /// gaps" section.
+    /// The height is the dimension's own, so the nether's 256 and a datapack's custom
+    /// height both clip edits at the real ceiling.
     #[must_use]
-    pub fn new(world: PumpkinWorld, world_height: i32) -> Self {
+    pub fn new(world: PumpkinWorld) -> Self {
         let min_y = world.get_min_y();
+        let height = i32::try_from(world.get_height()).unwrap_or(i32::MAX);
         let level = world.get_name();
         let dimension = world.get_dimension();
         Self {
             world,
             min_y,
-            max_y: min_y + world_height - 1,
+            max_y: min_y.saturating_add(height).saturating_sub(1),
             air: 0,
             registry: Registry::new(),
             actor: None,
@@ -318,6 +325,18 @@ impl Extent for PumpkinExtent {
         }
     }
 
+    /// The biome at `position`, or `None` when its chunk is not loaded.
+    ///
+    /// The host answers plains for an unloaded chunk, which cannot be told from a
+    /// real plains and would be recorded as the original biome of a cell that was
+    /// never read.
+    fn get_biome(&self, position: BlockPos) -> Option<BiomeId> {
+        if !chunk_loaded(&self.world, position) {
+            return None;
+        }
+        Some(crate::biomes::id_of(self.world.get_biome(wit(position))))
+    }
+
     fn min_y(&self) -> i32 {
         self.min_y
     }
@@ -349,6 +368,38 @@ impl WritableExtent for PumpkinExtent {
             return false;
         }
         self.write_block(position, block).await
+    }
+
+    /// Protection is asked about `position` alone, though the write changes the
+    /// whole 4x4x4 cell holding it.
+    ///
+    /// Returns `false` for a position the host would silently ignore - an unloaded
+    /// chunk or a Y outside the world - so the write is not recorded as a change
+    /// that can be undone over a biome that was never set.
+    async fn try_set_biome(&mut self, position: BlockPos, biome: BiomeId) -> bool {
+        if position.y < self.min_y
+            || position.y > self.max_y
+            || !chunk_loaded(&self.world, position)
+        {
+            return false;
+        }
+        let Some(biome) = crate::biomes::biome_of(biome) else {
+            return false;
+        };
+        if !crate::protection::allows(
+            self.actor.as_deref(),
+            &self.level,
+            &self.dimension,
+            position,
+            3,
+        )
+        .await
+        {
+            self.denied += 1;
+            return false;
+        }
+        self.world.set_biome(wit(position), biome);
+        true
     }
 }
 
@@ -448,6 +499,14 @@ pub fn wit(position: BlockPos) -> WitBlockPos {
 #[must_use]
 pub fn from_wit(position: WitBlockPos) -> BlockPos {
     BlockPos::new(position.x, position.y, position.z)
+}
+
+/// Whether the chunk holding `position` is loaded.
+///
+/// A biome read or write in an unloaded chunk is not a biome: the host answers
+/// plains for the read and ignores the write.
+fn chunk_loaded(world: &PumpkinWorld, position: BlockPos) -> bool {
+    world.is_chunk_loaded(position.x.div_euclid(16), position.z.div_euclid(16))
 }
 
 /// The world and the registry can be borrowed at the same time, one mutably.

@@ -15,6 +15,10 @@
 //! result without the machinery, and is what [`move_pairs`] and [`stack_pairs`] encode by
 //! returning pairs rather than writing.
 
+use std::collections::HashMap;
+
+use crate::biome::{BiomeId, cell_of, last_per_cell};
+use crate::extent::Extent;
 use crate::math::BlockPos;
 use crate::region::CuboidRegion;
 
@@ -145,9 +149,62 @@ pub fn would_stack_overlap(region: CuboidRegion, offset: BlockPos) -> bool {
     displaced.x < size.x && displaced.y < size.y && displaced.z < size.z
 }
 
+/// The `(destination, biome)` writes that carry each pair's biome along, which is the
+/// `-b` switch of `//move` and `//stack`.
+///
+/// Every source is read before anything is written, for the same reason the blocks are,
+/// and each source cell is read once. The writes are folded to one per destination cell.
+#[must_use]
+pub fn biome_pairs(source: &dyn Extent, pairs: &[Pair]) -> Vec<(BlockPos, BiomeId)> {
+    let mut read: HashMap<BlockPos, Option<BiomeId>> = HashMap::new();
+    last_per_cell(pairs.iter().filter_map(|pair| {
+        let biome = *read
+            .entry(cell_of(pair.from))
+            .or_insert_with(|| source.get_biome(pair.from));
+        biome.map(|biome| (pair.to, biome))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A world whose biome is the X of its cell.
+    struct Striped;
+
+    impl Extent for Striped {
+        fn get_block(&self, _position: BlockPos) -> crate::block::BlockValue {
+            crate::block::BlockValue::new(1)
+        }
+
+        fn get_biome(&self, position: BlockPos) -> Option<BiomeId> {
+            Some(cell_of(position).x as BiomeId)
+        }
+
+        fn min_y(&self) -> i32 {
+            0
+        }
+
+        fn max_y(&self) -> i32 {
+            15
+        }
+
+        fn air_state(&self) -> u16 {
+            0
+        }
+    }
+
+    /// `//move -b 4 up` takes each column's biome up with it, one write per cell.
+    #[test]
+    fn moved_biomes_follow_their_blocks() {
+        let region = CuboidRegion::new(BlockPos::new(0, 0, 0), BlockPos::new(7, 0, 0));
+        let pairs = move_pairs(region, BlockPos::new(0, 4, 0));
+        let biomes = biome_pairs(&Striped, &pairs);
+        assert_eq!(
+            biomes,
+            vec![(BlockPos::new(3, 4, 0), 0), (BlockPos::new(7, 4, 0), 1)]
+        );
+    }
 
     fn cube(x: i32, y: i32, z: i32, size: i32) -> CuboidRegion {
         CuboidRegion::new(
