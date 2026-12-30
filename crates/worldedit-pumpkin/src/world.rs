@@ -426,10 +426,19 @@ impl WritableExtent for PumpkinExtent {
 /// should not run a neighbour update per block, which is exactly what makes a
 /// large selection stall the tick. FAWE makes neighbour updates a separate,
 /// explicitly triggered pass for the same reason.
+///
+/// `moved` is set because omitting `notify-neighbors` still leaves Pumpkin
+/// running neighbour shape updates (and stripping `skip-drops` from them), which
+/// breaks and drops plants, flowers, torches and other support-dependent blocks
+/// when a block beneath or beside them is replaced first — notably during `//undo`.
+/// Plugin API v0.2 does not expose `UPDATE_KNOWN_SHAPE`, so `moved` is the flag
+/// that skips those shape updates (and stops beds and doors from breaking their
+/// other half).
 #[must_use]
 pub fn update_flags() -> BlockFlags {
     BlockFlags::NOTIFY_LISTENERS
         | BlockFlags::SKIP_DROPS
+        | BlockFlags::MOVED
         | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
 }
 
@@ -587,5 +596,17 @@ mod tests {
             ("waterlogged".to_string(), "false".to_string()),
         ];
         assert_ne!(render_key(&one), render_key(&different));
+    }
+
+    #[test]
+    fn update_flags_suppresses_shape_updates_and_drops() {
+        let flags = update_flags();
+        assert_eq!(
+            flags,
+            BlockFlags::NOTIFY_LISTENERS
+                | BlockFlags::SKIP_DROPS
+                | BlockFlags::MOVED
+                | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+        );
     }
 }
