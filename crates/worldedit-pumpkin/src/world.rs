@@ -260,20 +260,11 @@ impl PumpkinExtent {
         };
         if self.world.get_block_entity_nbt(wit(position)).is_some() {
             self.world
-                .set_block_state(
-                    wit(position),
-                    self.air,
-                    update_flags() | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK,
-                )
+                .set_block_state(wit(position), self.air, update_flags())
                 .await;
         }
-        let flags = if entity.is_some() {
-            update_flags() | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
-        } else {
-            update_flags()
-        };
         self.world
-            .set_block_state(wit(position), block.state, flags)
+            .set_block_state(wit(position), block.state, update_flags())
             .await;
         if let Some(entity) = entity
             && let Err(error) = self.world.set_block_entity_nbt(wit(position), &entity)
@@ -434,12 +425,18 @@ impl WritableExtent for PumpkinExtent {
 /// Plugin API v0.2 does not expose `UPDATE_KNOWN_SHAPE`, so `moved` is the flag
 /// that skips those shape updates (and stops beds and doors from breaking their
 /// other half).
+///
+/// `skip-block-added-callback` is set so placing gravity blocks (sand, gravel,
+/// anvils) or multi-block/fluid blocks during bulk edits does not immediately
+/// trigger `placed()` side effects such as falling; Pumpkin still creates default
+/// block entities when this flag is set.
 #[must_use]
 pub fn update_flags() -> BlockFlags {
     BlockFlags::NOTIFY_LISTENERS
         | BlockFlags::SKIP_DROPS
         | BlockFlags::MOVED
         | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+        | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
 }
 
 /// Renders properties as the WIT's `list<tuple<string, string>>`.
@@ -607,6 +604,7 @@ mod tests {
                 | BlockFlags::SKIP_DROPS
                 | BlockFlags::MOVED
                 | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+                | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
         );
     }
 }
