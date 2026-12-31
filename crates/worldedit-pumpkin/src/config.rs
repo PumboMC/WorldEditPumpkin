@@ -52,7 +52,7 @@ impl Default for Config {
             paste_blocks_per_tick: None,
             history_blocks_per_tick: None,
             biome_blocks_per_tick: None,
-            max_tick_millis: None,
+            max_tick_millis: Some(15),
             run_every_ticks: 1,
             fair_queue: true,
             max_queued_edits: None,
@@ -221,7 +221,7 @@ biome-blocks-per-tick: 0
 
 # Stop for this tick once this many milliseconds are used, even if blocks are left
 # in the budget. 0 means no time limit.
-max-tick-millis: 0
+max-tick-millis: 15
 
 # Work on every Nth server tick. 2 halves the load and the speed.
 run-every-ticks: 1

@@ -59,6 +59,12 @@ impl ChangeSet {
             .map(|(level, dimension)| (level.as_str(), dimension.as_str()))
     }
 
+    /// Consumes this change set into its recorded block changes, biome changes, and world.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<Change>, Vec<BiomeChange>, Option<(String, String)>) {
+        (self.changes, self.biomes, self.world)
+    }
+
     /// Append an existing change, preserving removal and entity data.
     pub fn push_change(&mut self, change: Change) {
         self.changes.push(change);

@@ -39,15 +39,16 @@ pub struct HistoryReplay {
 impl HistoryReplay {
     /// Prepare one history entry for replay.
     pub fn new(changes: ChangeSet, undo: bool) -> Self {
+        let (pending, pending_biomes, world) = changes.into_parts();
         let mut refused = ChangeSet::new();
         let mut applied = ChangeSet::new();
-        if let Some((level, dimension)) = changes.world() {
-            refused.set_world(level.to_owned(), dimension.to_owned());
-            applied.set_world(level.to_owned(), dimension.to_owned());
+        if let Some((level, dimension)) = world {
+            refused.set_world(level.clone(), dimension.clone());
+            applied.set_world(level, dimension);
         }
         Self {
-            pending: changes.changes().to_vec().into_iter(),
-            pending_biomes: changes.biome_changes().to_vec().into_iter(),
+            pending: pending.into_iter(),
+            pending_biomes: pending_biomes.into_iter(),
             undo,
             refused,
             applied,

@@ -31,8 +31,9 @@ impl Kind {
 
 /// The most blocks one job advances before the next player gets a turn.
 ///
-/// Also how often the time limit is checked, so it bounds how far a tick can overrun.
-const SLICE: usize = 512;
+/// Also how often the time limit is checked, so it bounds how far a tick can overrun
+/// even when writes fall back to the host's async path or WorldGuard IPC.
+const SLICE: usize = 128;
 
 /// A whole tick, in the units [`TickBudget`] counts.
 const WHOLE_TICK: u128 = 1 << 60;

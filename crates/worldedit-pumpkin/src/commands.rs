@@ -525,92 +525,69 @@ fn queue(
 ///
 /// The centre is `(min + max) / 2` with the division truncating toward zero, which is
 /// what `BlockVector3.div` does. Rounding instead would put a 1�—1�—N selection's
+/// The vertical column down the centre of a cuboid, as `//center` fills it.
+///
+/// The centre is `(min + max) / 2` with the division truncating toward zero, which is
+/// what `BlockVector3.div` does. Rounding instead would put a 1×1×N selection's
 /// column one block off for negative coordinates.
-fn center_positions(region: CuboidRegion) -> Vec<BlockPos> {
+fn center_iter(region: CuboidRegion) -> Box<dyn Iterator<Item = BlockPos> + Send + 'static> {
     let min = region.minimum();
-
     let max = region.maximum();
-
     let x = (min.x + max.x) / 2;
-
     let z = (min.z + max.z) / 2;
-
-    (min.y..=max.y).map(|y| BlockPos::new(x, y, z)).collect()
+    Box::new((min.y..=max.y).map(move |y| BlockPos::new(x, y, z)))
 }
+
 /// The four vertical faces of a cuboid, as `//walls` fills them.
 ///
 /// The top and bottom are excluded, and the corners are emitted once. A selection
 /// only two blocks wide or deep has no interior to exclude, so the whole thing is the
 /// wall — that is `CuboidRegion.getWalls`' own guard.
-fn wall_positions(region: CuboidRegion) -> Vec<BlockPos> {
+fn wall_iter(region: CuboidRegion) -> Box<dyn Iterator<Item = BlockPos> + Send + 'static> {
     let min = region.minimum();
-
     let max = region.maximum();
-
     let dimensions = region.dimensions();
-
     if dimensions.x <= 2 || dimensions.z <= 2 {
-        return walk_positions(region);
+        return jobs::walk(region);
     }
-
-    let mut positions = Vec::new();
-
-    for y in min.y..=max.y {
-        for z in min.z..=max.z {
-            for x in min.x..=max.x {
-                // The X faces run the full depth and so claim the corners. The Z faces
-
-                // start one block in, which is what FAWE's `UNIT_X` offsets do, so a
-
-                // corner is emitted once rather than twice.
-
-                let on_x_face = x == min.x || x == max.x;
-
-                let on_z_face = z == min.z || z == max.z;
-
-                if on_x_face || (on_z_face && x > min.x && x < max.x) {
-                    positions.push(BlockPos::new(x, y, z));
-                }
-            }
-        }
-    }
-
-    positions
+    // Emit only the perimeter of each Y slice without scanning or buffering the interior.
+    // X faces run the full Z depth (claiming corners); Z faces run strictly inside X.
+    Box::new((min.y..=max.y).flat_map(move |y| {
+        let west = (min.z..=max.z).map(move |z| BlockPos::new(min.x, y, z));
+        let east = (min.z..=max.z).map(move |z| BlockPos::new(max.x, y, z));
+        let north = (min.x + 1..max.x).map(move |x| BlockPos::new(x, y, min.z));
+        let south = (min.x + 1..max.x).map(move |x| BlockPos::new(x, y, max.z));
+        west.chain(east).chain(north).chain(south)
+    }))
 }
+
 /// All six faces of a cuboid, as `//faces` fills them.
 ///
 /// Every block with any coordinate on the selection's boundary, so edges and corners
 /// are emitted once.
-fn face_positions(region: CuboidRegion) -> Vec<BlockPos> {
+fn face_iter(region: CuboidRegion) -> Box<dyn Iterator<Item = BlockPos> + Send + 'static> {
     let min = region.minimum();
-
     let max = region.maximum();
-
-    let mut positions = Vec::new();
-
-    for x in min.x..=max.x {
-        for y in min.y..=max.y {
-            for z in min.z..=max.z {
-                let on_edge = x == min.x
-                    || x == max.x
-                    || y == min.y
-                    || y == max.y
-                    || z == min.z
-                    || z == max.z;
-
-                if on_edge {
-                    positions.push(BlockPos::new(x, y, z));
-                }
-            }
-        }
+    let dimensions = region.dimensions();
+    if dimensions.x <= 2 || dimensions.y <= 2 || dimensions.z <= 2 {
+        return jobs::walk(region);
     }
+    // Bottom and top cover the full X/Z plane; the four vertical walls cover strictly
+    // interior Y so edges and corners are emitted once without scanning the interior.
+    let bottom =
+        (min.z..=max.z).flat_map(move |z| (min.x..=max.x).map(move |x| BlockPos::new(x, min.y, z)));
+    let top =
+        (min.z..=max.z).flat_map(move |z| (min.x..=max.x).map(move |x| BlockPos::new(x, max.y, z)));
+    let walls = (min.y + 1..max.y).flat_map(move |y| {
+        let west = (min.z..=max.z).map(move |z| BlockPos::new(min.x, y, z));
+        let east = (min.z..=max.z).map(move |z| BlockPos::new(max.x, y, z));
+        let north = (min.x + 1..max.x).map(move |x| BlockPos::new(x, y, min.z));
+        let south = (min.x + 1..max.x).map(move |x| BlockPos::new(x, y, max.z));
+        west.chain(east).chain(north).chain(south)
+    });
+    Box::new(bottom.chain(top).chain(walls))
+}
 
-    positions
-}
-/// Every block of a cuboid, in the order a walk visits them.
-fn walk_positions(region: CuboidRegion) -> Vec<BlockPos> {
-    jobs::walk(region).collect()
-}
 /// The chunk the player is standing in, as `//chunk` selects it.
 ///
 /// A chunk is 16�—16 in X and Z, so its origin is the position with the low four bits
@@ -1977,7 +1954,7 @@ impl Sub for Center {
         queue(
             sender,
             extent,
-            Box::new(center_positions(region).into_iter()),
+            center_iter(region),
             &text(args, "pattern")?,
             None,
             caption::CENTER_CHANGED,
@@ -1999,7 +1976,7 @@ impl Sub for Walls {
         queue(
             sender,
             extent,
-            Box::new(wall_positions(region).into_iter()),
+            wall_iter(region),
             &text(args, "pattern")?,
             None,
             caption::WALLS_CHANGED,
@@ -2021,7 +1998,7 @@ impl Sub for Faces {
         queue(
             sender,
             extent,
-            Box::new(face_positions(region).into_iter()),
+            face_iter(region),
             &text(args, "pattern")?,
             None,
             caption::FACES_CHANGED,
@@ -3363,36 +3340,43 @@ impl<const BIOMES: bool> Sub for Stack<BIOMES> {
 
         let player = sender.get_name();
 
-        let pairs = worldedit_core::relocate::stack_pairs(region, offset, count);
+        let source = worldedit_core::relocate::positions(region);
 
-        // Read once, write `count` times: every pair re-reads the same source, and
+        // Read each source block once and repeat it lazily across `1..=count` copies,
+        // instead of reading the same source block `count` times and materializing
+        // `source.len() * count` destination pairs upfront.
+        let snapshot: std::sync::Arc<Vec<(BlockPos, BlockValue)>> = std::sync::Arc::new(
+            source
+                .into_iter()
+                .map(|from| (from, extent.get_block(from)))
+                .collect(),
+        );
 
-        // reading it fresh per copy would be correct only because the copies cannot
-
-        // overlap — which is exactly the case just refused.
-
-        let mut steps = Vec::with_capacity(pairs.len());
-
-        for pair in &pairs {
-            let block = extent.get_block(pair.from);
-
-            steps.push((pair.to, block));
-        }
-
-        let blocks = steps.len();
+        let len = snapshot.len();
+        let blocks = len.saturating_mul(count as usize);
 
         jobs::check_room(&player, 1)?;
 
         let biomes = if BIOMES {
+            let pairs = worldedit_core::relocate::stack_pairs(region, offset, count);
             worldedit_core::relocate::biome_pairs(&extent, &pairs)
         } else {
             Vec::new()
         };
 
+        let steps = (1..=count).flat_map(move |step| {
+            let shift = BlockPos::new(offset.x * step, offset.y * step, offset.z * step);
+            let snapshot = std::sync::Arc::clone(&snapshot);
+            (0..len).map(move |idx| {
+                let (from, block) = &snapshot[idx];
+                (from.offset(shift.x, shift.y, shift.z), block.clone())
+            })
+        });
+
         jobs::enqueue_paste_with_biomes(
             &player,
             extent,
-            Box::new(steps.into_iter()),
+            Box::new(steps),
             biomes,
             limit_for(&player),
         );
@@ -5221,6 +5205,18 @@ mod tests {
             BlockPos::new(first[0], first[1], first[2]),
             BlockPos::new(second[0], second[1], second[2]),
         )
+    }
+
+    fn center_positions(region: CuboidRegion) -> Vec<BlockPos> {
+        center_iter(region).collect()
+    }
+
+    fn wall_positions(region: CuboidRegion) -> Vec<BlockPos> {
+        wall_iter(region).collect()
+    }
+
+    fn face_positions(region: CuboidRegion) -> Vec<BlockPos> {
+        face_iter(region).collect()
     }
 
     fn sorted(positions: Vec<BlockPos>) -> Vec<[i32; 3]> {

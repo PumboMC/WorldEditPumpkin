@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use pumpkin_plugin_api::{
     World as PumpkinWorld,
     world::{
-        BlockFlags, BlockPos as WitBlockPos, block_state_to_info, get_all_blocks,
+        BlockFlags, BlockPos as WitBlockPos, Chunk, block_state_to_info, get_all_blocks,
         get_block_state_by_id, get_blocks_in_tag, resolve_block_state,
     },
 };
@@ -32,6 +32,9 @@ pub struct PumpkinExtent {
     level: String,
     dimension: String,
     denied: usize,
+    /// Single-entry cache of the last loaded chunk handle, avoiding repeated
+    /// `get_chunk` lookups while walking positions in YZX order.
+    cached_chunk: RefCell<Option<(i32, i32, Chunk)>>,
 }
 
 /// Block name lookup against the server's block registry.
@@ -233,7 +236,33 @@ impl PumpkinExtent {
             level,
             dimension,
             denied: 0,
+            cached_chunk: RefCell::new(None),
         }
+    }
+
+    /// Runs `f` with the loaded `Chunk` holding `position`, or returns `None` when
+    /// that chunk is not currently loaded.
+    fn with_loaded_chunk<R>(&self, position: BlockPos, f: impl FnOnce(&Chunk) -> R) -> Option<R> {
+        let cx = position.x.div_euclid(16);
+        let cz = position.z.div_euclid(16);
+        {
+            let cache = self.cached_chunk.borrow();
+            if let Some((cached_x, cached_z, chunk)) = cache.as_ref()
+                && *cached_x == cx
+                && *cached_z == cz
+                && chunk.is_loaded()
+            {
+                return Some(f(chunk));
+            }
+        }
+        let chunk = self.world.get_chunk(cx, cz)?;
+        if !chunk.is_loaded() {
+            *self.cached_chunk.borrow_mut() = None;
+            return None;
+        }
+        let result = f(&chunk);
+        *self.cached_chunk.borrow_mut() = Some((cx, cz, chunk));
+        Some(result)
     }
 
     pub fn with_actor(mut self, player: &str) -> Self {
@@ -258,7 +287,32 @@ impl PumpkinExtent {
                 return false;
             }
         };
-        if self.world.get_block_entity_nbt(wit(position)).is_some() {
+        let current_state = self
+            .with_loaded_chunk(position, |chunk| {
+                chunk.get_block_state_id(local_wit(position))
+            })
+            .unwrap_or_else(|| self.world.get_block_state_id(wit(position)));
+        let old_facts = block_facts(current_state);
+        let new_facts = block_facts(block.state);
+
+        // Synchronous chunk fast path: skips Pumpkin's per-block `run_blocking`
+        // threadpool hop while still marking the chunk dirty and calling
+        // `world.register_block_change` so `flush_block_updates()` batches Java
+        // `CMultiBlockUpdate` packets once per tick.
+        if position.y >= self.min_y
+            && position.y <= self.max_y
+            && can_use_chunk_fast_path(old_facts, new_facts, entity.is_some())
+            && self
+                .with_loaded_chunk(position, |chunk| {
+                    chunk.set_block_state(local_wit(position), block.state);
+                })
+                .is_some()
+        {
+            return true;
+        }
+
+        if old_facts.has_block_entity() && self.world.get_block_entity_nbt(wit(position)).is_some()
+        {
             self.world
                 .set_block_state(wit(position), self.air, update_flags())
                 .await;
@@ -303,7 +357,14 @@ impl PumpkinExtent {
 
 impl Extent for PumpkinExtent {
     fn get_block(&self, position: BlockPos) -> BlockValue {
-        let state = self.world.get_block_state_id(wit(position));
+        let state = self
+            .with_loaded_chunk(position, |chunk| {
+                chunk.get_block_state_id(local_wit(position))
+            })
+            .unwrap_or_else(|| self.world.get_block_state_id(wit(position)));
+        if !block_facts(state).has_block_entity() {
+            return BlockValue::new(state);
+        }
         match self.world.get_block_entity_nbt(wit(position)) {
             Some(bytes) => match crate::block_entity::from_host(&bytes) {
                 Ok(entity) => BlockValue::with_entity(state, entity),
@@ -467,26 +528,110 @@ pub fn render_key(properties: &[(String, String)]) -> String {
 }
 
 /// The few facts an edit asks about a block state.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct BlockFacts {
+    known: bool,
     is_air: bool,
     is_solid: bool,
     is_liquid: bool,
+    luminance: u8,
+    opacity: u8,
+    sided_transparency: bool,
+    block_entity_type: u16,
+    is_poi: bool,
+}
+
+impl Default for BlockFacts {
+    fn default() -> Self {
+        Self {
+            known: false,
+            is_air: false,
+            is_solid: false,
+            is_liquid: false,
+            luminance: 0,
+            opacity: 0,
+            sided_transparency: false,
+            block_entity_type: u16::MAX,
+            is_poi: false,
+        }
+    }
+}
+
+impl BlockFacts {
+    #[must_use]
+    const fn has_block_entity(self) -> bool {
+        !self.known || self.block_entity_type != u16::MAX
+    }
+}
+
+/// Whether replacing `old` with `new` can safely use the synchronous
+/// `chunk.set_block_state` fast path instead of `world.set_block_state`.
+///
+/// Falls back for unknown states, block entities (old, new, or explicit NBT),
+/// POI blocks, light-changing writes (`luminance` or `opacity` differs), and
+/// blocks with `sided_transparency` (whose shape can affect light occlusion).
+#[must_use]
+const fn can_use_chunk_fast_path(old: BlockFacts, new: BlockFacts, has_entity: bool) -> bool {
+    !has_entity
+        && old.known
+        && new.known
+        && old.block_entity_type == u16::MAX
+        && new.block_entity_type == u16::MAX
+        && !old.is_poi
+        && !new.is_poi
+        && old.luminance == new.luminance
+        && old.opacity == new.opacity
+        && !old.sided_transparency
+        && !new.sided_transparency
+}
+
+/// Whether `block_name` matches one of Pumpkin's `PoiType` blocks so
+/// `world.set_block_state` keeps `portal_poi` in sync.
+#[must_use]
+fn is_poi_block(block_name: &str) -> bool {
+    let bare = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+    matches!(
+        bare,
+        "blast_furnace"
+            | "smoker"
+            | "cartography_table"
+            | "brewing_stand"
+            | "composter"
+            | "barrel"
+            | "fletching_table"
+            | "cauldron"
+            | "water_cauldron"
+            | "lava_cauldron"
+            | "powder_snow_cauldron"
+            | "lectern"
+            | "stonecutter"
+            | "loom"
+            | "smithing_table"
+            | "grindstone"
+            | "bell"
+            | "beehive"
+            | "bee_nest"
+            | "nether_portal"
+            | "lodestone"
+            | "test_instance_block"
+    ) || bare.ends_with("_bed")
+        || bare.ends_with("_lightning_rod")
+        || bare == "lightning_rod"
 }
 
 /// Block facts by state id, looked up at most once per state.
 ///
 /// A mask asks about the same states once per block in the selection, and each
-/// `get_block_state_by_id` is a host call. Three booleans keep the cache small,
-/// where caching the whole `BlockState` (properties and both shape lists) would
-/// hold far more than is ever read.
+/// `get_block_state_by_id` is a host call. Keeping only the scalar flags keeps
+/// the cache small, where caching the whole `BlockState` (properties and both
+/// shape lists) would hold far more than is ever read.
 static BLOCK_FACTS: std::sync::OnceLock<std::sync::Mutex<Vec<Option<BlockFacts>>>> =
     std::sync::OnceLock::new();
 
-/// The air/solid/liquid facts for `state`.
+/// The cached scalar facts for `state`.
 ///
-/// An id the host does not know is all-false rather than a panic: a mask asks about
-/// every block in a selection, and an unrecognised id must not take the server down.
+/// An id the host does not know is marked `known: false` (so writes fall back
+/// to `world.set_block_state` and reads still check NBT) rather than panicking.
 fn block_facts(state: u16) -> BlockFacts {
     let cache = BLOCK_FACTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     let mut facts = cache
@@ -500,13 +645,30 @@ fn block_facts(state: u16) -> BlockFacts {
         facts[index] = Some(get_block_state_by_id(state).map_or_else(
             BlockFacts::default,
             |info| BlockFacts {
+                known: true,
                 is_air: info.is_air,
                 is_solid: info.is_solid,
                 is_liquid: info.is_liquid,
+                luminance: info.luminance,
+                opacity: info.opacity,
+                sided_transparency: info.sided_transparency,
+                block_entity_type: info.block_entity_type,
+                is_poi: is_poi_block(&info.block_name),
             },
         ));
     }
     facts[index].unwrap_or_default()
+}
+
+/// Converts an engine position into chunk-local X/Z (`0..16`) with absolute Y,
+/// matching `pumpkin-wasm-host`'s `chunk.get-block-state-id` / `set-block-state`.
+#[must_use]
+pub fn local_wit(position: BlockPos) -> WitBlockPos {
+    WitBlockPos {
+        x: position.x.rem_euclid(16),
+        y: position.y,
+        z: position.z.rem_euclid(16),
+    }
 }
 
 /// Converts an engine position into the WIT's.
@@ -606,5 +768,83 @@ mod tests {
                 | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
                 | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
         );
+    }
+
+    #[test]
+    fn local_wit_wraps_negative_coordinates_into_chunk_range() {
+        assert_eq!(local_wit(BlockPos::new(-1, 64, -17)).x, 15);
+        assert_eq!(local_wit(BlockPos::new(-1, 64, -17)).y, 64);
+        assert_eq!(local_wit(BlockPos::new(-1, 64, -17)).z, 15);
+        assert_eq!(local_wit(BlockPos::new(-16, 10, 32)).x, 0);
+        assert_eq!(local_wit(BlockPos::new(-16, 10, 32)).z, 0);
+    }
+
+    #[test]
+    fn chunk_fast_path_falls_back_when_side_effects_matter() {
+        let opaque = BlockFacts {
+            known: true,
+            is_solid: true,
+            opacity: 15,
+            ..BlockFacts::default()
+        };
+        assert!(can_use_chunk_fast_path(opaque, opaque, false));
+        assert!(!can_use_chunk_fast_path(opaque, opaque, true));
+        assert!(!can_use_chunk_fast_path(
+            BlockFacts::default(),
+            opaque,
+            false
+        ));
+        assert!(!can_use_chunk_fast_path(
+            BlockFacts {
+                block_entity_type: 1,
+                ..opaque
+            },
+            opaque,
+            false
+        ));
+        assert!(!can_use_chunk_fast_path(
+            opaque,
+            BlockFacts {
+                luminance: 15,
+                ..opaque
+            },
+            false
+        ));
+        assert!(!can_use_chunk_fast_path(
+            opaque,
+            BlockFacts {
+                opacity: 0,
+                ..opaque
+            },
+            false
+        ));
+        assert!(!can_use_chunk_fast_path(
+            opaque,
+            BlockFacts {
+                sided_transparency: true,
+                ..opaque
+            },
+            false
+        ));
+        assert!(!can_use_chunk_fast_path(
+            opaque,
+            BlockFacts {
+                is_poi: true,
+                ..opaque
+            },
+            false
+        ));
+    }
+
+    #[test]
+    fn poi_blocks_are_recognized_with_or_without_namespace() {
+        assert!(is_poi_block("minecraft:bell"));
+        assert!(is_poi_block("barrel"));
+        assert!(is_poi_block("minecraft:red_bed"));
+        assert!(is_poi_block("minecraft:waxed_exposed_lightning_rod"));
+        assert!(is_poi_block("minecraft:test_instance_block"));
+        assert!(!is_poi_block("minecraft:stone"));
+        assert!(!is_poi_block("minecraft:bedrock"));
+        assert!(!is_poi_block("minecraft:oak_planks"));
     }
 }

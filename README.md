@@ -35,7 +35,7 @@ Edits are spread over server ticks. Settings are in `plugins/data/WorldEdit/conf
 | `paste-blocks-per-tick` | `0` | Separate speed for pastes, stacks and moved blocks. `0` uses `blocks-per-tick`. |
 | `history-blocks-per-tick` | `0` | Separate speed for undo and redo. `0` uses `blocks-per-tick`. |
 | `biome-blocks-per-tick` | `0` | Separate speed for `//setbiome`. `0` uses `blocks-per-tick`. |
-| `max-tick-millis` | `0` | Stops for the tick after this many milliseconds. Checked every 512 blocks. `0` is no limit. |
+| `max-tick-millis` | `15` | Stops for the tick after this many milliseconds. Checked every 128 blocks. `0` is no limit. |
 | `run-every-ticks` | `1` | Works on every Nth tick. |
 | `fair-queue` | `true` | Players take turns within each tick. `false` finishes the oldest edit first. |
 | `max-queued-edits` | `0` | Edits that may wait on the whole server. `0` is no limit. |
